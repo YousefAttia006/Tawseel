@@ -203,6 +203,7 @@ export default function TrackDelivery() {
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [cancelMode, setCancelMode] = useState<'refund' | 'credit' | null>(null);
   const [pickupOtp, setPickupOtp] = useState<string | null>(null);
+  const [storeResponseSent, setStoreResponseSent] = useState(false);
 
   // Fetch OTP when driver arrives at pickup
   useEffect(() => {
@@ -358,6 +359,20 @@ export default function TrackDelivery() {
     }
   };
 
+
+  const recordStoreResponse = async (response: 'arrived' | 'not_arrived' | 'order_not_ready') => {
+    if (!delivery || !user) return;
+    const now = new Date().toISOString();
+    const updates: Record<string, unknown> = { store_response: response, store_response_at: now };
+    if (response === 'order_not_ready') updates.store_delay_started_at = now;
+    await supabase.from('deliveries').update(updates).eq('id', delivery.id);
+    await supabase.rpc('append_delivery_event', {
+      p_delivery_id: delivery.id,
+      p_event_type: `store_response_${response}`,
+      p_payload: {},
+    });
+    setStoreResponseSent(true);
+  };
 
   // Reason codes — serious=true creates an Admin incident; store_fault=true means
   // the complaint may reflect Store packing rather than Rider error (no auto-penalty).
@@ -657,18 +672,55 @@ export default function TrackDelivery() {
           </div>
         )}
 
-        {/* Pickup OTP — shown to store when driver has arrived */}
+        {/* Pickup OTP + Store response — shown when driver has marked arrival */}
         {delivery.status === 'arriving_pickup' && (
-          <div className="bg-primary/5 border-2 border-primary/20 rounded-2xl p-4 text-center space-y-1">
-            <p className="text-xs font-bold text-primary uppercase tracking-widest">
-              {lang === 'ar' ? 'كود الاستلام — أعطه للسائق' : 'Pickup Code — give this to the driver'}
-            </p>
-            {pickupOtp ? (
-              <p className="text-4xl font-black tracking-[0.35em] text-primary">{pickupOtp}</p>
-            ) : (
-              <p className="text-sm text-muted-foreground animate-pulse">
-                {lang === 'ar' ? 'جارٍ إنشاء الكود...' : 'Generating code…'}
+          <div className="space-y-3">
+            <div className="bg-primary/5 border-2 border-primary/20 rounded-2xl p-4 text-center space-y-1">
+              <p className="text-xs font-bold text-primary uppercase tracking-widest">
+                {lang === 'ar' ? 'كود الاستلام — أعطه للسائق' : 'Pickup Code — give this to the driver'}
               </p>
+              {pickupOtp ? (
+                <p className="text-4xl font-black tracking-[0.35em] text-primary">{pickupOtp}</p>
+              ) : (
+                <p className="text-sm text-muted-foreground animate-pulse">
+                  {lang === 'ar' ? 'جارٍ إنشاء الكود...' : 'Generating code…'}
+                </p>
+              )}
+            </div>
+            {!storeResponseSent && !delivery.store_response && (
+              <div className="bg-card border border-border rounded-2xl p-4 space-y-3">
+                <p className="text-sm font-semibold text-center">
+                  {lang === 'ar' ? 'هل وصل السائق؟' : 'Did the Rider arrive?'}
+                </p>
+                <div className="space-y-2">
+                  <Button
+                    onClick={() => recordStoreResponse('arrived')}
+                    className="w-full h-11 rounded-xl font-bold bg-accent hover:bg-accent/90 text-accent-foreground"
+                  >
+                    {lang === 'ar' ? 'نعم، وصل السائق' : 'Yes, the Rider arrived'}
+                  </Button>
+                  <Button
+                    onClick={() => recordStoreResponse('order_not_ready')}
+                    variant="outline"
+                    className="w-full h-11 rounded-xl font-medium border-warning text-warning hover:bg-warning/10"
+                  >
+                    {lang === 'ar' ? 'وصل السائق ولكن الطلب غير جاهز' : 'Rider arrived, order is not ready'}
+                  </Button>
+                  <Button
+                    onClick={() => recordStoreResponse('not_arrived')}
+                    variant="outline"
+                    className="w-full h-11 rounded-xl font-medium border-destructive/50 text-destructive hover:bg-destructive/5"
+                  >
+                    {lang === 'ar' ? 'لا، لم يصل السائق' : 'No, the Rider did not arrive'}
+                  </Button>
+                </div>
+              </div>
+            )}
+            {(storeResponseSent || delivery.store_response) && (
+              <div className="flex items-center gap-2 text-sm font-medium justify-center text-accent">
+                <CheckCircle className="w-4 h-4" />
+                {lang === 'ar' ? 'تم تسجيل ردّك' : 'Response recorded'}
+              </div>
             )}
           </div>
         )}

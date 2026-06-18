@@ -68,6 +68,7 @@ export default function DriverDashboard() {
   const [otpInput, setOtpInput] = useState('');
   const [otpError, setOtpError] = useState('');
   const [otpVerifying, setOtpVerifying] = useState(false);
+  const [geofenceChecking, setGeofenceChecking] = useState(false);
   const prevPendingCountRef = useRef(0);
 
   // Play sound when new orders arrive while driver is online
@@ -268,12 +269,80 @@ export default function DriverDashboard() {
     toast.success(lang === 'ar' ? 'تم تأكيد الاستلام' : 'Pickup confirmed');
   };
 
+  /** Returns metres between two lat/lng points (Haversine) */
+  function haversineM(lat1: number, lng1: number, lat2: number, lng2: number) {
+    const R = 6371e3;
+    const φ1 = lat1 * Math.PI / 180, φ2 = lat2 * Math.PI / 180;
+    const Δφ = (lat2 - lat1) * Math.PI / 180;
+    const Δλ = (lng2 - lng1) * Math.PI / 180;
+    const a = Math.sin(Δφ/2)**2 + Math.cos(φ1)*Math.cos(φ2)*Math.sin(Δλ/2)**2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  }
+
+  /**
+   * Geofence-gated arrival: returns true if driver is close enough,
+   * or shows a toast and returns false.
+   * targetLat/Lng: the target location (store or dropoff)
+   * label: 'store' or 'dropoff' for the toast message
+   */
+  async function checkGeofenceArrival(
+    targetLat: number, targetLng: number, label: 'store' | 'dropoff'
+  ): Promise<{ ok: boolean; lat?: number; lng?: number; accuracy?: number }> {
+    return new Promise((resolve) => {
+      if (!navigator.geolocation) { resolve({ ok: true }); return; }
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const dist = haversineM(pos.coords.latitude, pos.coords.longitude, targetLat, targetLng);
+          const acc  = pos.coords.accuracy ?? 0;
+          // Allow 100m normally, 200m when GPS accuracy is poor (>50m reported error)
+          const radius = acc > 50 ? 200 : 100;
+          if (dist <= radius) {
+            resolve({ ok: true, lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: acc });
+          } else {
+            const placeAr = label === 'store' ? 'المتجر' : 'موقع التوصيل';
+            const placeEn = label === 'store' ? 'the Store'  : 'the drop-off point';
+            toast.error(
+              lang === 'ar'
+                ? `يجب أن تكون بالقرب من ${placeAr} (على بعد ${Math.round(dist)} م)`
+                : `You must be near ${placeEn} (${Math.round(dist)} m away)`
+            );
+            resolve({ ok: false });
+          }
+        },
+        () => {
+          // GPS unavailable — allow with a warning
+          toast(lang === 'ar' ? 'تعذّر تحديد موقعك، جارٍ المتابعة…' : 'Could not get your location, proceeding anyway…');
+          resolve({ ok: true });
+        },
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 15000 }
+      );
+    });
+  }
+
   const updateDeliveryStatus = async (newStatus: string) => {
     if (!activeDelivery || !user || !driverProfile) return;
 
+    // Geofence check for store arrival
+    if (newStatus === 'arriving_pickup' && activeDelivery.pickup_lat && activeDelivery.pickup_lng) {
+      setGeofenceChecking(true);
+      const geo = await checkGeofenceArrival(activeDelivery.pickup_lat, activeDelivery.pickup_lng, 'store');
+      setGeofenceChecking(false);
+      if (!geo.ok) return;
+    }
+
+    // Geofence check for drop-off arrival
+    if (newStatus === 'delivered' && activeDelivery.dropoff_lat && activeDelivery.dropoff_lng) {
+      setGeofenceChecking(true);
+      const geo = await checkGeofenceArrival(activeDelivery.dropoff_lat, activeDelivery.dropoff_lng, 'dropoff');
+      setGeofenceChecking(false);
+      if (!geo.ok) return;
+    }
+
     const updates: any = { status: newStatus };
+    if (newStatus === 'arriving_pickup') updates.arrived_pickup_at = new Date().toISOString();
     if (newStatus === 'delivered') {
       updates.delivered_at = new Date().toISOString();
+      updates.arrived_dropoff_at = new Date().toISOString();
       const isTrial = driverProfile.trial_deliveries_completed < 10;
       const commission = isTrial ? 0 : driverProfile.commission_per_delivery;
       updates.commission_amount = commission;
@@ -294,6 +363,13 @@ export default function DriverDashboard() {
       delivery_id: activeDelivery.id,
       status: newStatus,
       changed_by: user.id,
+    });
+
+    // Append immutable event
+    await supabase.rpc('append_delivery_event', {
+      p_delivery_id: activeDelivery.id,
+      p_event_type: newStatus,
+      p_payload: {},
     });
 
     // Send notification
@@ -667,9 +743,12 @@ export default function DriverDashboard() {
                       updateDeliveryStatus(statusActions[activeDelivery.status].next);
                     }
                   }}
+                  disabled={geofenceChecking}
                   className="w-full h-14 text-base font-black rounded-2xl"
                 >
-                  {statusActions[activeDelivery.status].label}
+                  {geofenceChecking
+                    ? (lang === 'ar' ? 'جارٍ تحديد الموقع…' : 'Checking location…')
+                    : statusActions[activeDelivery.status].label}
                 </Button>
               )}
 
