@@ -195,6 +195,7 @@ export default function TrackDelivery() {
   const [showRating, setShowRating] = useState(false);
   const [rating, setRating] = useState(5);
   const [ratingComment, setRatingComment] = useState('');
+  const [ratingReasons, setRatingReasons] = useState<string[]>([]);
   const [hasRated, setHasRated] = useState(false);
   const [statusHistory, setStatusHistory] = useState<any[]>([]);
   const [etaText, setEtaText] = useState<string | null>(null);
@@ -358,14 +359,30 @@ export default function TrackDelivery() {
   };
 
 
+  const REASON_CODES: { id: string; en: string; ar: string; serious?: boolean }[] = [
+    { id: 'late_pickup',   en: 'Late to pickup',      ar: 'تأخر في الاستلام' },
+    { id: 'late_delivery', en: 'Late delivery',       ar: 'تأخر في التوصيل' },
+    { id: 'rude_behavior', en: 'Rude behavior',       ar: 'سلوك غير لائق',   serious: true },
+    { id: 'wrong_item',    en: 'Wrong / missing item', ar: 'بضاعة خاطئة أو مفقودة' },
+    { id: 'item_damaged',  en: 'Item damaged',        ar: 'بضاعة تالفة',     serious: true },
+    { id: 'no_contact',    en: 'Could not reach',     ar: 'لم يرد على الاتصال' },
+  ];
+
+  const toggleReason = (id: string) =>
+    setRatingReasons(prev => prev.includes(id) ? prev.filter(r => r !== id) : [...prev, id]);
+
   const submitRating = async () => {
     if (!delivery || !user) return;
+    const isSerious = rating <= 2 ||
+      ratingReasons.some(r => REASON_CODES.find(c => c.id === r)?.serious);
     const { error } = await supabase.from('ratings').insert({
       delivery_id: delivery.id,
       store_user_id: user.id,
       driver_user_id: delivery.driver_user_id,
       rating,
       comment: ratingComment || null,
+      reason_codes: ratingReasons,
+      is_serious_complaint: isSerious,
     });
     if (error) toast.error(t.common.error);
     else {
@@ -671,11 +688,34 @@ export default function TrackDelivery() {
             <p className="text-sm font-semibold">{t.store.rateDriver}</p>
             <div className="flex gap-2 justify-center">
               {[1, 2, 3, 4, 5].map((s) => (
-                <button key={s} onClick={() => setRating(s)} className="p-1">
+                <button key={s} onClick={() => { setRating(s); if (s > 3) setRatingReasons([]); }} className="p-1">
                   <Star className={cn('w-8 h-8', s <= rating ? 'text-warning fill-warning' : 'text-border')} />
                 </button>
               ))}
             </div>
+            {rating <= 3 && (
+              <div className="space-y-1.5">
+                <p className="text-xs text-muted-foreground font-medium">
+                  {lang === 'ar' ? 'ما المشكلة؟ (اختياري)' : 'What went wrong? (optional)'}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {REASON_CODES.map(rc => (
+                    <button
+                      key={rc.id}
+                      onClick={() => toggleReason(rc.id)}
+                      className={cn(
+                        'px-3 py-1.5 rounded-full text-xs font-medium border transition-colors',
+                        ratingReasons.includes(rc.id)
+                          ? 'bg-destructive/10 border-destructive/40 text-destructive'
+                          : 'bg-secondary border-border text-muted-foreground',
+                      )}
+                    >
+                      {lang === 'ar' ? rc.ar : rc.en}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <Textarea
               placeholder={t.store.ratingComment}
               value={ratingComment}

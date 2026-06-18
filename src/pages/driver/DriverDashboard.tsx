@@ -272,7 +272,6 @@ export default function DriverDashboard() {
     if (!activeDelivery || !user || !driverProfile) return;
 
     const updates: any = { status: newStatus };
-    if (newStatus === 'picked_up') updates.picked_up_at = new Date().toISOString();
     if (newStatus === 'delivered') {
       updates.delivered_at = new Date().toISOString();
       const isTrial = driverProfile.trial_deliveries_completed < 10;
