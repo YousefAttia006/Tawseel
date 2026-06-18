@@ -27,8 +27,8 @@ export default function StoreSettingsPayment() {
     try {
       const result = await startCardSave('/store/settings/payment');
 
-      if (Capacitor.isNativePlatform()) {
-        // Native iOS: use Paymob SDK — no browser opens
+      if (Capacitor.getPlatform() === 'ios') {
+        // iOS native — Paymob SDK sheet (no browser opens)
         const pay = await PaymobNative.pay({
           publicKey: result.publicKey,
           clientSecret: result.clientSecret,
@@ -48,7 +48,7 @@ export default function StoreSettingsPayment() {
           toast.error(pay.errorMessage || 'Card could not be saved. Please try again.');
         }
       } else {
-        // Web / browser fallback
+        // Android native + Web — browser checkout (Custom Tab on Android)
         setCheckout(result);
       }
     } catch (err: unknown) {

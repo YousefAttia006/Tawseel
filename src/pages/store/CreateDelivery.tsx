@@ -33,10 +33,10 @@ export default function CreateDelivery() {
   useSwipeBack();
   const { hasCard, loading: cardLoading, refetch: refetchCard, startCardSave } = usePaymentCard();
   const [cardAdding, setCardAdding] = useState(false);
-  // checkout: used for card-save gate (web only)
+  // checkout: used for card-save gate (non-iOS native + web)
   const [checkout, setCheckout] = useState<{ intentId: string; checkoutUrl: string } | null>(null);
-  // paymentCheckout: used for delivery payment (web only)
-  const [paymentCheckout, setPaymentCheckout] = useState<{ intentId: string; checkoutUrl: string } | null>(null);
+  // paymentCheckout: used for delivery payment (non-iOS native + web)
+  const [paymentCheckout, setPaymentCheckout] = useState<{ intentId: string; checkoutUrl: string; deliveryId: string } | null>(null);
 
 
   const DRAFT_KEY = 'tawseel_create_delivery_draft';
@@ -167,11 +167,11 @@ export default function CreateDelivery() {
         throw new Error(data?.error || (error instanceof Error ? error.message : 'Failed to start payment'));
       }
 
-      if (Capacitor.isNativePlatform()) {
-        // STEP 3 — Open the Paymob SDK sheet. We do NOT read the result for delivery creation —
-        // the webhook (paymob-webhook) will set delivery status → finding_driver when payment
-        // is confirmed server-side. If payment is rejected, the delivery stays pending and the
-        // track page will show the appropriate state.
+      if (Capacitor.getPlatform() === 'ios') {
+        // STEP 3 (iOS only) — Open the Paymob native SDK sheet.
+        // The webhook (paymob-webhook) sets delivery status → finding_driver when payment
+        // is confirmed server-side. If payment is rejected, delivery stays pending and
+        // the track page shows the appropriate state.
         try {
           const result = await PaymobNative.pay({
             publicKey: data.public_key as string,
@@ -189,14 +189,18 @@ export default function CreateDelivery() {
           // Don't delete delivery — charge may have gone through; webhook will confirm
         }
 
-        // STEP 4 — Navigate immediately. Zero network calls needed here.
-        // TrackDelivery listens in realtime — when webhook fires and sets
-        // status = finding_driver, the UI updates automatically.
+        // STEP 4 — Navigate immediately; no network calls needed.
+        // TrackDelivery listens via realtime — status updates automatically when webhook fires.
         clearDraft();
         navigate(`/store/track/${deliveryId}`);
       } else {
-        // Web fallback: show checkout modal
-        setPaymentCheckout({ intentId: data.intent_id as string, checkoutUrl: data.checkout_url as string });
+        // Android native + Web — open Paymob checkout in Custom Tab (Android) or browser (web).
+        // Payment confirmation comes from the webhook via realtime and DB polling in the modal.
+        setPaymentCheckout({
+          intentId: data.intent_id as string,
+          checkoutUrl: data.checkout_url as string,
+          deliveryId: deliveryId!,
+        });
       }
     } catch (err: any) {
       // Clean up the delivery row if payment setup failed before the sheet opened
@@ -243,7 +247,8 @@ export default function CreateDelivery() {
               setCardAdding(true);
               try {
                 const result = await startCardSave('/store/create');
-                if (Capacitor.isNativePlatform()) {
+                if (Capacitor.getPlatform() === 'ios') {
+                  // iOS native — Paymob SDK sheet
                   const pay = await PaymobNative.pay({
                     publicKey: result.publicKey,
                     clientSecret: result.clientSecret,
@@ -264,6 +269,7 @@ export default function CreateDelivery() {
                     toast.error(pay.errorMessage || 'Card could not be saved. Please try again.');
                   }
                 } else {
+                  // Android native + Web — browser checkout (Custom Tab on Android)
                   setCheckout(result);
                 }
               } catch (err: unknown) {
@@ -299,7 +305,7 @@ export default function CreateDelivery() {
         <PaymobCheckoutModal
           checkoutUrl={paymentCheckout.checkoutUrl}
           intentId={paymentCheckout.intentId}
-          onSuccess={() => createDeliveryAfterPayment(paymentCheckout.intentId)}
+          onSuccess={() => { setPaymentCheckout(null); clearDraft(); navigate(`/store/track/${paymentCheckout.deliveryId}`); }}
           onError={(msg) => { setPaymentCheckout(null); toast.error(msg); }}
           onClose={() => setPaymentCheckout(null)}
         />
