@@ -72,7 +72,6 @@ Deno.serve(async (req: Request) => {
   try {
     const payload = await req.json() as Record<string, unknown>;
     const hmacSecret = Deno.env.get("PAYMOB_HMAC")!;
-    // Paymob sends the HMAC as a URL query param (?hmac=...), not in the body
     const receivedHmac = new URL(req.url).searchParams.get("hmac") || String(payload.hmac || "");
     const callbackType = String(payload.type || "");
     const obj = payload.obj as Record<string, unknown> | undefined;
@@ -96,7 +95,6 @@ Deno.serve(async (req: Request) => {
 
       if (!token) return new Response("OK", { status: 200 });
 
-      // Find the owning user: first by Paymob order id on the intent, then by email
       let userId: string | null = null;
       let intentId: string | null = null;
 
@@ -133,9 +131,6 @@ Deno.serve(async (req: Request) => {
 
       await saveCard(supabase, userId, token, maskedPan || null, cardType || null);
       if (intentId) {
-        // Only mark card_saved on card_save intents — delivery_payment intents
-        // get their status set by the TRANSACTION callback (paid/failed). Overwriting
-        // them here would lose that status.
         const { data: intentRow } = await supabase
           .from("payment_intents")
           .select("intent_type, status")
@@ -162,10 +157,6 @@ Deno.serve(async (req: Request) => {
     const merchantOrderId = String(order?.merchant_order_id || "");
     const paymobNumericOrderId = String(order?.id || "");
 
-    // Resolve our payment intent. The RELIABLE key is the numeric Paymob order id
-    // (obj.order.id), which we stored as paymob_order_id at intention creation.
-    // The v1 intention flow does NOT echo merchant_order_id back reliably, so we
-    // match on the numeric order id first and only fall back to merchant_order_id.
     let intent: Record<string, unknown> | null = null;
 
     if (paymobNumericOrderId) {
@@ -194,7 +185,13 @@ Deno.serve(async (req: Request) => {
       return new Response("OK", { status: 200 });
     }
 
-    // Keep the numeric order id in sync (covers fallback-matched intents)
+    // Idempotency: if intent is already in a terminal state, do nothing.
+    const currentStatus = String(intent.status || "");
+    if (currentStatus === "paid" || currentStatus === "card_saved" || currentStatus === "failed") {
+      console.warn("Webhook for already-terminal intent", intent.id, "status:", currentStatus, "— ignoring");
+      return new Response("OK", { status: 200 });
+    }
+
     if (paymobNumericOrderId && intent.paymob_order_id !== paymobNumericOrderId) {
       await supabase
         .from("payment_intents")
@@ -210,7 +207,6 @@ Deno.serve(async (req: Request) => {
       return new Response("OK", { status: 200 });
     }
 
-    // Extract card token from source_data (may be absent — TOKEN callback covers that case)
     const sourceData = obj.source_data as Record<string, unknown> | undefined;
     const tokenData = (sourceData?.token_data ?? {}) as Record<string, unknown>;
     const cardToken = String(
@@ -230,7 +226,6 @@ Deno.serve(async (req: Request) => {
           .update({ status: "card_saved", paymob_transaction_id: transactionId })
           .eq("id", intent.id);
       } else {
-        // Token not in transaction payload — check if the TOKEN callback already saved it
         const { data: existingCard } = await supabase
           .from("payment_cards")
           .select("id")
@@ -243,8 +238,6 @@ Deno.serve(async (req: Request) => {
             .update({ status: "card_saved", paymob_transaction_id: transactionId })
             .eq("id", intent.id);
         } else {
-          // Leave pending — the TOKEN callback will finish the job.
-          // Store the transaction id for traceability.
           await supabase
             .from("payment_intents")
             .update({ paymob_transaction_id: transactionId })
@@ -259,20 +252,34 @@ Deno.serve(async (req: Request) => {
         .update({ status: "paid", paymob_transaction_id: transactionId })
         .eq("id", intent.id);
 
-      // Activate the delivery: pending → finding_driver
-      // The app creates the delivery row BEFORE opening the payment sheet so it
-      // always exists by the time this webhook fires.
+      // Activate the delivery only if it is still in the expected state.
+      // Guards against late or duplicate webhooks reopening a cancelled/delivered order.
       if (intent.delivery_id) {
-        await supabase
+        const { data: delivery } = await supabase
           .from("deliveries")
-          .update({ status: "finding_driver", payment_status: "paid" })
-          .eq("id", intent.delivery_id);
+          .select("status, payment_status")
+          .eq("id", intent.delivery_id as string)
+          .maybeSingle();
 
-        await supabase.from("order_status_history").insert({
-          delivery_id: intent.delivery_id,
-          status: "finding_driver",
-          changed_by: intent.user_id,
-        });
+        if (delivery && delivery.status === "pending" && delivery.payment_status !== "paid") {
+          await supabase
+            .from("deliveries")
+            .update({ status: "finding_driver", payment_status: "paid" })
+            .eq("id", intent.delivery_id as string);
+
+          await supabase.from("order_status_history").insert({
+            delivery_id: intent.delivery_id,
+            status: "finding_driver",
+            changed_by: intent.user_id,
+          });
+        } else {
+          console.warn(
+            "Webhook: delivery", intent.delivery_id,
+            "is in status", delivery?.status,
+            "payment_status", delivery?.payment_status,
+            "— skipping status transition",
+          );
+        }
       }
     }
 

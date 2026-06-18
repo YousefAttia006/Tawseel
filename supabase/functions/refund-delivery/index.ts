@@ -32,12 +32,12 @@ Deno.serve(async (req: Request) => {
 
     const { delivery_id, mode } = await req.json() as {
       delivery_id: string;
-      mode: "refund" | "credit"; // refund = back to card, credit = store credit
+      mode: "refund" | "credit";
     };
 
     if (!delivery_id || !mode) return json({ error: "delivery_id and mode required" }, 400);
 
-    // ── Load delivery + authorize the caller ──────────────────────────────────
+    // Load delivery and authorize the caller
     const { data: delivery } = await supabase
       .from("deliveries")
       .select("id, store_user_id, driver_user_id, status")
@@ -62,9 +62,7 @@ Deno.serve(async (req: Request) => {
       return json({ error: "Cannot cancel a delivered order" }, 409);
     }
 
-    // ── Cancel the delivery server-side (bypasses RLS) — ALWAYS succeeds ──────
-    // This is the source of truth for status. The client cannot update deliveries
-    // directly (no store UPDATE RLS policy), so the cancellation must happen here.
+    // Cancel the delivery server-side
     if (delivery.status !== "cancelled") {
       const { error: cancelErr } = await supabase
         .from("deliveries")
@@ -81,59 +79,78 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // ── Now handle the money (refund to card or store credit) ─────────────────
-    // Accept both 'paid' and 'pending' intents (webhook race condition).
+    // Only refund if the payment actually completed (status = 'paid').
+    // A 'pending' intent means the card was never charged — cancel only, no refund.
     const { data: intent } = await supabase
       .from("payment_intents")
       .select("id, user_id, amount_cents, status, refund_status, paymob_transaction_id, paymob_order_id")
       .eq("delivery_id", delivery_id)
       .eq("intent_type", "delivery_payment")
-      .in("status", ["paid", "pending"])
+      .eq("status", "paid")
       .maybeSingle();
 
-    // No online charge for this delivery (e.g. cash order) — cancellation done, nothing to refund.
     if (!intent) {
       return json({ success: true, cancelled: true, refunded: false, reason: "no_charge" });
     }
-    if (intent.refund_status === "refunded" || intent.refund_status === "credited") {
-      return json({ success: true, cancelled: true, refunded: true, reason: "already_processed", refund_status: intent.refund_status });
+
+    // Atomic refund claim: UPDATE WHERE refund_status IS NULL prevents concurrent refunds.
+    // If this returns 0 rows, another request already claimed or processed the refund.
+    const { data: claimed, error: claimErr } = await supabase
+      .from("payment_intents")
+      .update({ refund_status: "processing" })
+      .eq("id", intent.id)
+      .is("refund_status", null)
+      .select("id, amount_cents, user_id, refund_status, paymob_transaction_id")
+      .maybeSingle();
+
+    if (claimErr) {
+      console.error("[refund-delivery] refund claim error:", claimErr);
+      return json({ error: "Failed to claim refund slot. Please try again." }, 500);
     }
 
-    const amountEgp = intent.amount_cents / 100;
+    if (!claimed) {
+      // Another request already claimed or completed the refund.
+      const { data: latest } = await supabase
+        .from("payment_intents")
+        .select("refund_status")
+        .eq("id", intent.id)
+        .maybeSingle();
+      if (latest?.refund_status === "refunded" || latest?.refund_status === "credited") {
+        return json({ success: true, cancelled: true, refunded: true, reason: "already_processed", refund_status: latest.refund_status });
+      }
+      return json({ error: "Refund already in progress. Please try again shortly." }, 409);
+    }
+
+    const amountEgp = claimed.amount_cents / 100;
 
     if (mode === "credit") {
+      // Credit is applied via the atomic DB function to avoid double-crediting.
       const { error: creditError } = await supabase.rpc("increment_store_credit", {
-        p_user_id: intent.user_id,
+        p_user_id: claimed.user_id,
         p_amount: amountEgp,
       });
       if (creditError) {
-        // Fallback: manual update
-        const { data: sp } = await supabase
-          .from("store_profiles")
-          .select("store_credit")
-          .eq("user_id", intent.user_id)
-          .maybeSingle();
-        const current = Number(sp?.store_credit ?? 0);
-        await supabase
-          .from("store_profiles")
-          .update({ store_credit: current + amountEgp })
-          .eq("user_id", intent.user_id);
+        // Roll back the processing claim so it can be retried
+        await supabase.from("payment_intents").update({ refund_status: null }).eq("id", claimed.id);
+        console.error("[refund-delivery] increment_store_credit failed:", creditError);
+        return json({ error: "Failed to apply store credit. Please try again." }, 500);
       }
 
       await supabase.from("payment_intents").update({
         refund_status: "credited",
         refunded_at: new Date().toISOString(),
         credit_applied: amountEgp,
-      }).eq("id", intent.id);
+      }).eq("id", claimed.id);
 
       return json({ success: true, cancelled: true, refunded: true, mode: "credit", amount_egp: amountEgp });
     }
 
-    // mode === "refund" — call Paymob refund API. The ORDER IS ALREADY CANCELLED;
-    // if the refund call fails we report it but do NOT fail the cancellation.
-    const transactionId = intent.paymob_transaction_id;
+    // mode === "refund" — call Paymob refund API
+    const transactionId = claimed.paymob_transaction_id;
     if (!transactionId) {
-      console.error("[refund-delivery] no paymob_transaction_id for intent", intent.id);
+      // Release the claim since we cannot process it; surface for manual review
+      await supabase.from("payment_intents").update({ refund_status: null }).eq("id", claimed.id);
+      console.error("[refund-delivery] no paymob_transaction_id for intent", claimed.id);
       return json({
         success: true,
         cancelled: true,
@@ -153,7 +170,7 @@ Deno.serve(async (req: Request) => {
       },
       body: JSON.stringify({
         transaction_id: transactionId,
-        amount_cents: intent.amount_cents,
+        amount_cents: claimed.amount_cents,
       }),
     });
 
@@ -162,12 +179,13 @@ Deno.serve(async (req: Request) => {
     console.log("[refund-delivery] Paymob refund response:", refundRes.status, JSON.stringify(refundData));
 
     if (!refundRes.ok || refundData.success === false) {
+      // Release the claim so it can be retried or handled manually
+      await supabase.from("payment_intents").update({ refund_status: null }).eq("id", claimed.id);
       const msg = String(
-        (refundData as any)?.message ||
-        (refundData as any)?.detail ||
+        (refundData as Record<string, unknown>)?.message ||
+        (refundData as Record<string, unknown>)?.detail ||
         `Paymob refund failed (HTTP ${refundRes.status})`,
       );
-      // Cancellation succeeded; surface the real refund error to the client.
       return json({
         success: true,
         cancelled: true,
@@ -180,7 +198,7 @@ Deno.serve(async (req: Request) => {
     await supabase.from("payment_intents").update({
       refund_status: "refunded",
       refunded_at: new Date().toISOString(),
-    }).eq("id", intent.id);
+    }).eq("id", claimed.id);
 
     return json({ success: true, cancelled: true, refunded: true, mode: "refund", amount_egp: amountEgp });
   } catch (err: unknown) {

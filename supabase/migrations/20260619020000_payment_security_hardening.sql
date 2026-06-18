@@ -1,0 +1,5 @@
+-- Remote stub: applied via Supabase MCP at 20260619020000.
+-- Adds deduct_store_credit_for_card_charge SECURITY DEFINER function.
+-- Atomic store-credit deduction with FOR UPDATE row lock and idempotency key.
+-- Used by charge-delivery Edge Function for partial-credit + card-charge path.
+-- See supabase/functions/charge-delivery/index.ts for usage context.

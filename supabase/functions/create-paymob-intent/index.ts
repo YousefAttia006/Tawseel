@@ -26,9 +26,56 @@ Deno.serve(async (req: Request) => {
     }
 
     const body = await req.json();
-    const { intent_type = "card_save", delivery_id, amount_egp, return_to, native = false } = body;
+    const { intent_type = "card_save", delivery_id, return_to, native = false } = body;
 
-    const amount_cents = intent_type === "card_save" ? 100 : Math.round((Number(amount_egp) || 1) * 100);
+    // card_save: fixed 1 EGP (100 cents) — no client-supplied amount accepted.
+    // delivery_payment: amount derived from the delivery row, never from client.
+    let amount_cents: number;
+
+    if (intent_type === "card_save") {
+      amount_cents = 100;
+    } else if (intent_type === "delivery_payment") {
+      if (!delivery_id) {
+        return new Response(JSON.stringify({ error: "delivery_id is required for delivery_payment" }), {
+          status: 400, headers: CORS,
+        });
+      }
+
+      // Verify delivery exists, belongs to this store, and is in the correct state.
+      const { data: delivery, error: deliveryErr } = await supabase
+        .from("deliveries")
+        .select("id, store_user_id, status, payment_status, payout_amount, commission_amount")
+        .eq("id", delivery_id)
+        .maybeSingle();
+
+      if (deliveryErr || !delivery) {
+        return new Response(JSON.stringify({ error: "Delivery not found" }), { status: 404, headers: CORS });
+      }
+      if (delivery.store_user_id !== user.id) {
+        return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403, headers: CORS });
+      }
+      if (delivery.status !== "pending") {
+        return new Response(JSON.stringify({ error: "Delivery is not in pending state" }), {
+          status: 409, headers: CORS,
+        });
+      }
+      if (delivery.payment_status === "paid") {
+        return new Response(JSON.stringify({ error: "Delivery has already been paid" }), {
+          status: 409, headers: CORS,
+        });
+      }
+
+      // Amount derived from trusted DB columns, not from client.
+      const deliveryPrice = Number(delivery.payout_amount ?? 0) + Number(delivery.commission_amount ?? 0);
+      if (deliveryPrice <= 0) {
+        return new Response(JSON.stringify({ error: "Delivery has no charge amount set" }), {
+          status: 400, headers: CORS,
+        });
+      }
+      amount_cents = Math.round(deliveryPrice * 100);
+    } else {
+      return new Response(JSON.stringify({ error: "Invalid intent_type" }), { status: 400, headers: CORS });
+    }
 
     // Fetch billing info from profile
     let firstName = "Customer", lastName = "User", phone = "01000000000";
@@ -127,14 +174,12 @@ Deno.serve(async (req: Request) => {
     }
 
     // Store Paymob's NUMERIC order id — this is what appears in the transaction
-    // webhook as obj.order.id and is the reliable key to match on. The v1
-    // intention flow does NOT echo our merchant_order_id back, so matching on it
-    // fails. The numeric order id lives in intention_order_id / payment_keys[].order_id.
+    // webhook as obj.order.id and is the reliable key to match on.
     const paymentKeys = paymobData.payment_keys as Array<Record<string, unknown>> | undefined;
     const numericOrderId =
       paymobData.intention_order_id ||
       paymentKeys?.[0]?.order_id ||
-      paymobData.id; // last-resort fallback
+      paymobData.id;
     if (numericOrderId) {
       await supabase
         .from("payment_intents")
