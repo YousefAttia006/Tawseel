@@ -1,0 +1,3 @@
+-- Remote version: 20260618180610 (driver_topup_request_policy)
+-- Full SQL is in: 20260618140000_driver_topup_request.sql
+-- Applied via Supabase MCP. This stub aligns local tracking with the remote version.

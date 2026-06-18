@@ -1,0 +1,4 @@
+-- Migration: create_device_tokens_table
+-- Remote version: 20260609114905
+-- Applied via Supabase MCP in a prior session.
+-- This stub tracks the migration locally. SQL was applied directly to the DB.

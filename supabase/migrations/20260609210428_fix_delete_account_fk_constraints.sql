@@ -1,0 +1,4 @@
+-- Migration: fix_delete_account_fk_constraints
+-- Remote version: 20260609210428
+-- Applied via Supabase MCP in a prior session.
+-- This stub tracks the migration locally. SQL was applied directly to the DB.

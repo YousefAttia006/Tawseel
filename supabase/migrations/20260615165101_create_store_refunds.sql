@@ -1,0 +1,4 @@
+-- Migration: create_store_refunds
+-- Remote version: 20260615165101
+-- Applied via Supabase MCP in a prior session.
+-- This stub tracks the migration locally. SQL was applied directly to the DB.

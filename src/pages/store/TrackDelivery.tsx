@@ -359,13 +359,22 @@ export default function TrackDelivery() {
   };
 
 
-  const REASON_CODES: { id: string; en: string; ar: string; serious?: boolean }[] = [
-    { id: 'late_pickup',   en: 'Late to pickup',      ar: 'تأخر في الاستلام' },
-    { id: 'late_delivery', en: 'Late delivery',       ar: 'تأخر في التوصيل' },
-    { id: 'rude_behavior', en: 'Rude behavior',       ar: 'سلوك غير لائق',   serious: true },
-    { id: 'wrong_item',    en: 'Wrong / missing item', ar: 'بضاعة خاطئة أو مفقودة' },
-    { id: 'item_damaged',  en: 'Item damaged',        ar: 'بضاعة تالفة',     serious: true },
-    { id: 'no_contact',    en: 'Could not reach',     ar: 'لم يرد على الاتصال' },
+  // Reason codes — serious=true creates an Admin incident; store_fault=true means
+  // the complaint may reflect Store packing rather than Rider error (no auto-penalty).
+  const REASON_CODES: { id: string; en: string; ar: string; serious?: boolean; store_fault?: boolean }[] = [
+    { id: 'late_pickup',            en: 'Late arrival at Store',        ar: 'وصل السائق متأخراً إلى المتجر' },
+    { id: 'late_delivery',          en: 'Late delivery',                ar: 'تأخر في التوصيل' },
+    { id: 'no_insulated_bag',       en: 'No insulated delivery bag',    ar: 'لم يستخدم حقيبة عازلة' },
+    { id: 'order_not_delivered',    en: 'Order not delivered',          ar: 'لم يتم تسليم الطلب',            serious: true },
+    { id: 'order_damaged',          en: 'Order damaged or spilled',     ar: 'الطلب تالف أو انسكب',           serious: true },
+    { id: 'rider_unreachable',      en: 'Rider unreachable',            ar: 'لا يمكن التواصل مع السائق' },
+    { id: 'wrong_rider',            en: 'Wrong Rider',                  ar: 'السائق المستلِم غير المعين',      serious: true },
+    { id: 'wrong_vehicle',          en: 'Wrong vehicle',                ar: 'مركبة مختلفة عن المسجلة' },
+    { id: 'wrong_plate',            en: 'Wrong plate number',           ar: 'لوحة تسجيل مختلفة' },
+    { id: 'unprofessional',         en: 'Unprofessional behaviour',     ar: 'سلوك غير مهني',                  serious: true },
+    { id: 'pickup_not_followed',    en: 'Pickup procedure not followed',ar: 'لم يتبع إجراءات الاستلام',       serious: true },
+    { id: 'wrong_or_missing_item',  en: 'Wrong or missing item',        ar: 'صنف خاطئ أو مفقود',              store_fault: true },
+    { id: 'other',                  en: 'Other',                        ar: 'سبب آخر' },
   ];
 
   const toggleReason = (id: string) =>
@@ -373,6 +382,10 @@ export default function TrackDelivery() {
 
   const submitRating = async () => {
     if (!delivery || !user) return;
+    if (ratingReasons.includes('other') && !ratingComment.trim()) {
+      toast.error(lang === 'ar' ? 'يرجى كتابة السبب' : 'Please describe the issue');
+      return;
+    }
     const isSerious = rating <= 2 ||
       ratingReasons.some(r => REASON_CODES.find(c => c.id === r)?.serious);
     const { error } = await supabase.from('ratings').insert({
@@ -693,29 +706,36 @@ export default function TrackDelivery() {
                 </button>
               ))}
             </div>
-            {rating <= 3 && (
-              <div className="space-y-1.5">
-                <p className="text-xs text-muted-foreground font-medium">
-                  {lang === 'ar' ? 'ما المشكلة؟ (اختياري)' : 'What went wrong? (optional)'}
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  {REASON_CODES.map(rc => (
-                    <button
-                      key={rc.id}
-                      onClick={() => toggleReason(rc.id)}
-                      className={cn(
-                        'px-3 py-1.5 rounded-full text-xs font-medium border transition-colors',
-                        ratingReasons.includes(rc.id)
+            <div className="space-y-1.5">
+              <p className="text-xs text-muted-foreground font-medium">
+                {lang === 'ar' ? 'هل هناك مشكلة؟ (اختياري)' : 'Any issues? (optional)'}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {REASON_CODES.map(rc => (
+                  <button
+                    key={rc.id}
+                    onClick={() => toggleReason(rc.id)}
+                    className={cn(
+                      'px-3 py-1.5 rounded-full text-xs font-medium border transition-colors',
+                      ratingReasons.includes(rc.id)
+                        ? rc.serious
                           ? 'bg-destructive/10 border-destructive/40 text-destructive'
-                          : 'bg-secondary border-border text-muted-foreground',
-                      )}
-                    >
-                      {lang === 'ar' ? rc.ar : rc.en}
-                    </button>
-                  ))}
-                </div>
+                          : 'bg-warning/10 border-warning/40 text-warning'
+                        : 'bg-secondary border-border text-muted-foreground',
+                    )}
+                  >
+                    {lang === 'ar' ? rc.ar : rc.en}
+                  </button>
+                ))}
               </div>
-            )}
+              {ratingReasons.includes('wrong_or_missing_item') && (
+                <p className="text-[10px] text-muted-foreground bg-secondary rounded-lg px-2 py-1.5">
+                  {lang === 'ar'
+                    ? 'ملاحظة: قد تكون هذه المشكلة من التغليف في المتجر وليست خطأ السائق. سيراجعها الإدارة.'
+                    : 'Note: this may be a Store packing issue, not the Rider\'s fault. Admin will review.'}
+                </p>
+              )}
+            </div>
             <Textarea
               placeholder={t.store.ratingComment}
               value={ratingComment}

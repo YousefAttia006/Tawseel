@@ -1,0 +1,4 @@
+-- Migration: extend_column_protection_trigger
+-- Remote version: 20260618135155
+-- Applied via Supabase MCP in a prior session.
+-- This stub tracks the migration locally. SQL was applied directly to the DB.

@@ -1,0 +1,4 @@
+-- Migration: security_tests
+-- Remote version: 20260618135224
+-- Applied via Supabase MCP in a prior session.
+-- This stub tracks the migration locally. SQL was applied directly to the DB.

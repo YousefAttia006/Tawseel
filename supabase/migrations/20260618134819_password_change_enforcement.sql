@@ -1,0 +1,4 @@
+-- Migration: password_change_enforcement
+-- Remote version: 20260618134819
+-- Applied via Supabase MCP in a prior session.
+-- This stub tracks the migration locally. SQL was applied directly to the DB.

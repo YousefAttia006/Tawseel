@@ -775,9 +775,6 @@ export default function AdminDashboard() {
                   <span>{d.vehicle_type}</span>
                   {d.cash_amount > 0 && <span className="text-warning font-semibold flex items-center gap-1"><Banknote className="w-3.5 h-3.5" />{d.cash_amount} {t.common.egp}</span>}
                   {d.commission_amount > 0 && <span className="text-accent">{t.admin.commission}: {d.commission_amount} {t.common.egp}</span>}
-                  {d.delivery_photo_url && (
-                    <a href={d.delivery_photo_url} target="_blank" rel="noreferrer" className="text-accent underline">📷 Proof</a>
-                  )}
                 </div>
               </div>
             ))}

@@ -1,0 +1,4 @@
+-- Migration: add_store_credit_and_payment_refund_fields
+-- Remote version: 20260616224946
+-- Applied via Supabase MCP in a prior session.
+-- This stub tracks the migration locally. SQL was applied directly to the DB.

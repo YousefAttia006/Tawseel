@@ -1,0 +1,3 @@
+-- Remote version: 20260618180558 (pickup_otp_hardening)
+-- Full SQL is in: 20260618120000_pickup_otp_hardening.sql
+-- Applied via Supabase MCP. This stub aligns local tracking with the remote version.

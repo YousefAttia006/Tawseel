@@ -1,0 +1,3 @@
+-- Remote version: 20260618180607 (ratings_reason_codes)
+-- Full SQL is in: 20260618130000_ratings_reason_codes.sql
+-- Applied via Supabase MCP. This stub aligns local tracking with the remote version.

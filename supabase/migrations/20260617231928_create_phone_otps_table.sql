@@ -1,0 +1,4 @@
+-- Migration: create_phone_otps_table
+-- Remote version: 20260617231928
+-- Applied via Supabase MCP in a prior session.
+-- This stub tracks the migration locally. SQL was applied directly to the DB.

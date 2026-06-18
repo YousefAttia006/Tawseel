@@ -1,0 +1,4 @@
+-- Migration: store_rider_ids_and_driver_phone_verification
+-- Remote version: 20260618131222
+-- Applied via Supabase MCP in a prior session.
+-- This stub tracks the migration locally. SQL was applied directly to the DB.

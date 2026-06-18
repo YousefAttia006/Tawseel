@@ -1,0 +1,4 @@
+-- Migration: create_delivery_pricing
+-- Remote version: 20260609182019
+-- Applied via Supabase MCP in a prior session.
+-- This stub tracks the migration locally. SQL was applied directly to the DB.
