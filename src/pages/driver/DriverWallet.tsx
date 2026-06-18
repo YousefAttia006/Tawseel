@@ -5,15 +5,42 @@ import { supabase } from '@/integrations/supabase/client';
 import { BottomNav, driverNavItems } from '@/components/BottomNav';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Wallet, ArrowUpCircle, ArrowDownCircle, CreditCard } from 'lucide-react';
+import { Wallet, ArrowUpCircle, ArrowDownCircle, CreditCard, AlertCircle, CheckCircle2, Clock, MessageCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 
+const WHATSAPP_SUPPORT = 'https://wa.me/201000000000';
+
+const REVIEW_REASON_LABEL: Record<string, { en: string; ar: string }> = {
+  late_pickup:          { en: 'Late pickup',            ar: 'تأخر الاستلام' },
+  late_delivery:        { en: 'Late delivery',           ar: 'تأخر التوصيل' },
+  no_insulated_bag:     { en: 'No insulated bag',        ar: 'لا توجد حقيبة عازلة' },
+  order_not_delivered:  { en: 'Order not delivered',     ar: 'الطلب لم يُسلَّم' },
+  order_damaged:        { en: 'Order damaged',            ar: 'الطلب تالف' },
+  rider_unreachable:    { en: 'Rider unreachable',       ar: 'السائق لا يمكن الوصول إليه' },
+  wrong_rider:          { en: 'Wrong rider',             ar: 'سائق خاطئ' },
+  wrong_vehicle:        { en: 'Wrong vehicle',           ar: 'مركبة خاطئة' },
+  wrong_plate:          { en: 'Wrong plate',             ar: 'لوحة خاطئة' },
+  unprofessional:       { en: 'Unprofessional behaviour',ar: 'سلوك غير مهني' },
+  pickup_not_followed:  { en: 'Pickup not followed',     ar: 'لم يتبع إجراءات الاستلام' },
+  wrong_or_missing_item:{ en: 'Wrong/missing item',      ar: 'عنصر خاطئ / مفقود' },
+  other:                { en: 'Other',                   ar: 'أخرى' },
+};
+
+const STATUS_META: Record<string, { labelEn: string; labelAr: string; color: string }> = {
+  pending:           { labelEn: 'Under review',   labelAr: 'قيد المراجعة',     color: 'text-warning' },
+  approved_full:     { labelEn: 'Approved — full',labelAr: 'موافق — كامل',     color: 'text-accent' },
+  approved_partial:  { labelEn: 'Partial release',labelAr: 'إفراج جزئي',       color: 'text-accent' },
+  approved_none:     { labelEn: 'Not approved',   labelAr: 'غير موافق',         color: 'text-destructive' },
+  appealed:          { labelEn: 'Appealed',        labelAr: 'تمّ التظلّم',       color: 'text-primary' },
+};
+
 export default function DriverWallet() {
-  const { t } = useLanguage();
+  const { t, lang } = useLanguage();
   const { user } = useAuth();
   const [driverProfile, setDriverProfile] = useState<any>(null);
   const [transactions, setTransactions] = useState<any[]>([]);
+  const [earningsReviews, setEarningsReviews] = useState<any[]>([]);
   const [showTopUp, setShowTopUp] = useState(false);
   const [topUpAmount, setTopUpAmount] = useState('200');
   const [topUpMethod, setTopUpMethod] = useState<'instapay' | 'vodafone_cash'>('instapay');
@@ -26,6 +53,9 @@ export default function DriverWallet() {
     supabase.from('driver_balance_transactions').select('*').eq('driver_user_id', user.id)
       .order('created_at', { ascending: false }).limit(50)
       .then(({ data }) => { if (data) setTransactions(data); });
+    supabase.from('rider_earnings_review').select('*, deliveries(id)').eq('driver_user_id', user.id)
+      .order('created_at', { ascending: false }).limit(20)
+      .then(({ data }) => { if (data) setEarningsReviews(data); });
   }, [user?.id]);
 
   const requestTopUp = async () => {
@@ -59,17 +89,44 @@ export default function DriverWallet() {
       </div>
 
       {/* Balance Card */}
-      {driverProfile && (
-        <div className="mx-5 mb-6 bg-card rounded-2xl border border-border p-6 text-center">
-          <Wallet className="w-8 h-8 mx-auto mb-2 text-accent" />
-          <p className="text-3xl font-black">{driverProfile.balance} <span className="text-lg font-medium text-muted-foreground">{t.common.egp}</span></p>
-          <p className="text-xs text-muted-foreground mt-1">{t.driver.commission}: {driverProfile.commission_per_delivery} {t.common.egp}</p>
-          <Button onClick={() => setShowTopUp(!showTopUp)} className="mt-4 h-12 px-8 font-bold rounded-xl gap-2">
-            <CreditCard className="w-4 h-4" />
-            {t.driver.topUp}
-          </Button>
-        </div>
-      )}
+      {driverProfile && (() => {
+        const underReviewTotal = earningsReviews
+          .filter(r => r.review_status === 'pending' || r.review_status === 'appealed')
+          .reduce((s: number, r: any) => s + Number(r.amount_under_review ?? 0), 0);
+        const totalEarned = transactions
+          .filter((tx: any) => ['delivery_earning', 'review_release'].includes(tx.type))
+          .reduce((s: number, tx: any) => s + Number(tx.amount ?? 0), 0);
+        return (
+          <div className="mx-5 mb-6 bg-card rounded-2xl border border-border p-6 space-y-4">
+            <div className="text-center">
+              <Wallet className="w-8 h-8 mx-auto mb-2 text-accent" />
+              <p className="text-3xl font-black">{driverProfile.balance} <span className="text-lg font-medium text-muted-foreground">{t.common.egp}</span></p>
+              <p className="text-xs text-muted-foreground mt-1">{lang === 'ar' ? 'الرصيد المتاح للسحب' : 'Available to withdraw'}</p>
+            </div>
+            <div className="grid grid-cols-3 gap-3 pt-2 border-t border-border">
+              <div className="text-center">
+                <p className="text-[11px] text-muted-foreground mb-1">{lang === 'ar' ? 'قيد المراجعة' : 'Under review'}</p>
+                <p className="text-base font-bold text-warning">{underReviewTotal.toFixed(2)}</p>
+                <p className="text-[10px] text-muted-foreground">{t.common.egp}</p>
+              </div>
+              <div className="text-center border-x border-border">
+                <p className="text-[11px] text-muted-foreground mb-1">{lang === 'ar' ? 'إجمالي المكتسب' : 'Total earned'}</p>
+                <p className="text-base font-bold">{totalEarned.toFixed(2)}</p>
+                <p className="text-[10px] text-muted-foreground">{t.common.egp}</p>
+              </div>
+              <div className="text-center">
+                <p className="text-[11px] text-muted-foreground mb-1">{lang === 'ar' ? 'العمولة' : 'Commission'}</p>
+                <p className="text-base font-bold">{driverProfile.commission_per_delivery}</p>
+                <p className="text-[10px] text-muted-foreground">{t.common.egp}</p>
+              </div>
+            </div>
+            <Button onClick={() => setShowTopUp(!showTopUp)} className="w-full h-12 font-bold rounded-xl gap-2">
+              <CreditCard className="w-4 h-4" />
+              {t.driver.topUp}
+            </Button>
+          </div>
+        );
+      })()}
 
       {/* Top Up Form */}
       {showTopUp && (
@@ -111,6 +168,72 @@ export default function DriverWallet() {
           <Button onClick={requestTopUp} disabled={loading} className="w-full h-12 font-bold rounded-xl">
             {loading ? t.common.loading : t.driver.requestTopUp}
           </Button>
+        </div>
+      )}
+
+      {/* Earnings Under Review */}
+      {earningsReviews.length > 0 && (
+        <div className="px-5 mb-6">
+          <h2 className="text-sm font-semibold text-muted-foreground mb-3">
+            {lang === 'ar' ? 'أرباح قيد المراجعة' : 'Earnings Under Review'}
+          </h2>
+          <div className="space-y-3">
+            {earningsReviews.map((review: any) => {
+              const meta = STATUS_META[review.review_status] ?? STATUS_META.pending;
+              const reasonKey = review.review_reason as string;
+              const reasonLabel = REVIEW_REASON_LABEL[reasonKey]
+                ? (lang === 'ar' ? REVIEW_REASON_LABEL[reasonKey].ar : REVIEW_REASON_LABEL[reasonKey].en)
+                : reasonKey;
+              const isPending = review.review_status === 'pending' || review.review_status === 'appealed';
+              return (
+                <div key={review.id} className="bg-card rounded-xl border border-border p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {isPending
+                        ? <Clock className="w-4 h-4 text-warning flex-shrink-0" />
+                        : review.review_status === 'approved_none'
+                          ? <AlertCircle className="w-4 h-4 text-destructive flex-shrink-0" />
+                          : <CheckCircle2 className="w-4 h-4 text-accent flex-shrink-0" />
+                      }
+                      <span className={cn('text-sm font-semibold', meta.color)}>
+                        {lang === 'ar' ? meta.labelAr : meta.labelEn}
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-muted-foreground">
+                      {new Date(review.created_at).toLocaleDateString()}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <div>
+                      <span className="text-muted-foreground">{lang === 'ar' ? 'المبلغ المُعلَّق' : 'Under review'}</span>
+                      <p className="font-bold text-sm">{Number(review.amount_under_review).toFixed(2)} {t.common.egp}</p>
+                    </div>
+                    {review.final_approved_amount != null && (
+                      <div>
+                        <span className="text-muted-foreground">{lang === 'ar' ? 'المُفرَج عنه' : 'Released'}</span>
+                        <p className="font-bold text-sm text-accent">{Number(review.final_approved_amount).toFixed(2)} {t.common.egp}</p>
+                      </div>
+                    )}
+                  </div>
+                  <p className="text-xs text-muted-foreground">{lang === 'ar' ? 'السبب: ' : 'Reason: '}{reasonLabel}</p>
+                  {review.resolution_notes && (
+                    <p className="text-xs text-muted-foreground italic">"{review.resolution_notes}"</p>
+                  )}
+                  {isPending && (
+                    <a
+                      href={WHATSAPP_SUPPORT}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-2 text-xs font-semibold text-accent mt-1"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      {lang === 'ar' ? 'تواصل لتقديم تظلّم' : 'Contact support to appeal'}
+                    </a>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 
