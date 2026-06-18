@@ -593,15 +593,6 @@ export default function TrackDelivery() {
               <p className="text-xs text-muted-foreground">{delivery.notes}</p>
             </>
           )}
-          {delivery.delivery_photo_url && (
-            <>
-              <div className="border-t border-border" />
-              <div>
-                <p className="text-[10px] font-medium text-muted-foreground uppercase tracking-wider mb-1">{t.proofOfDelivery?.takePhoto || 'Delivery Photo'}</p>
-                <img src={delivery.delivery_photo_url} alt="Delivery proof" className="w-full h-32 object-cover rounded-lg" />
-              </div>
-            </>
-          )}
         </div>
 
         {/* Driver info with chat + call */}

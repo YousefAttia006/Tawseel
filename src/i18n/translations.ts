@@ -336,11 +336,6 @@ export const translations = {
       dispatchMode: 'Dispatch Mode',
       noDrivers: 'No drivers available right now',
     },
-    proofOfDelivery: {
-      takePhoto: 'Take Delivery Photo',
-      tooFar: 'You must be within 50m of the customer to take the delivery photo.',
-      photoRequired: 'Delivery photo required before marking as delivered.',
-    },
     driverOnboarding: {
       stepOf: 'Step',
       step1Title: 'Personal Information',
@@ -774,11 +769,6 @@ export const translations = {
       standardRequest: 'طلب عادي',
       dispatchMode: 'وضع الإرسال',
       noDrivers: 'لا يوجد سائقين متاحين حاليًا',
-    },
-    proofOfDelivery: {
-      takePhoto: 'التقط صورة التسليم',
-      tooFar: 'يجب أن تكون على بعد 50 متر من العميل لالتقاط صورة التسليم.',
-      photoRequired: 'صورة التسليم مطلوبة قبل تأكيد التوصيل.',
     },
     driverOnboarding: {
       stepOf: 'خطوة',

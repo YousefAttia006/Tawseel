@@ -12,7 +12,7 @@ import { ChatSheet } from '@/components/ChatSheet';
 import { Button } from '@/components/ui/button';
 import { sendOrderStatusNotification } from '@/hooks/useNotifications';
 import { unlockAudio, playOrderNotification } from '@/lib/orderSound';
-import { MapPin, Bike, Wallet, Package, Star, Lock, Phone, Camera, Navigation, Banknote, MessageCircle } from 'lucide-react';
+import { MapPin, Bike, Wallet, Package, Star, Lock, Phone, Navigation, Banknote, MessageCircle } from 'lucide-react';
 
 // Numeric-only order ID: first 8 hex chars of UUID parsed as int % 100000000, zero-padded
 const numericId = (id: string) => {
@@ -64,8 +64,6 @@ export default function DriverDashboard() {
   const [activeDelivery, setActiveDelivery] = useState<any>(null);
   const [storeProfile, setStoreProfile] = useState<any>(null);
   const [gateLoading, setGateLoading] = useState(true);
-  const [deliveryPhotoUrl, setDeliveryPhotoUrl] = useState<string | null>(null);
-  const [isWithin50m, setIsWithin50m] = useState(false);
   const prevPendingCountRef = useRef(0);
 
   // Play sound when new orders arrive while driver is online
@@ -139,28 +137,6 @@ export default function DriverDashboard() {
       .subscribe();
     return () => { supabase.removeChannel(channel); };
   }, [activeDelivery?.id]);
-
-  // Check proximity to dropoff for proof of delivery
-  useEffect(() => {
-    if (!activeDelivery || activeDelivery.status !== 'en_route') return;
-    if (!activeDelivery.dropoff_lat || !activeDelivery.dropoff_lng) return;
-
-    const checkProximity = () => {
-      navigator.geolocation.getCurrentPosition((pos) => {
-        const R = 6371e3;
-        const lat1 = pos.coords.latitude * Math.PI / 180;
-        const lat2 = activeDelivery.dropoff_lat * Math.PI / 180;
-        const dLat = (activeDelivery.dropoff_lat - pos.coords.latitude) * Math.PI / 180;
-        const dLng = (activeDelivery.dropoff_lng - pos.coords.longitude) * Math.PI / 180;
-        const a = Math.sin(dLat/2)**2 + Math.cos(lat1)*Math.cos(lat2)*Math.sin(dLng/2)**2;
-        const d = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-        setIsWithin50m(d <= 50);
-      });
-    };
-    checkProximity();
-    const interval = setInterval(checkProximity, 10000);
-    return () => clearInterval(interval);
-  }, [activeDelivery]);
 
   // Realtime delivery requests
   useEffect(() => {
@@ -259,26 +235,8 @@ export default function DriverDashboard() {
     toast.success(t.delivery.accepted);
   };
 
-  const handleDeliveryPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !activeDelivery || !user) return;
-    const path = `delivery-proofs/${activeDelivery.id}/${Date.now()}.jpg`;
-    const { error } = await supabase.storage.from('driver-documents').upload(path, file);
-    if (error) { toast.error(t.common.error); return; }
-    const { data: urlData } = supabase.storage.from('driver-documents').getPublicUrl(path);
-    setDeliveryPhotoUrl(urlData.publicUrl);
-    await supabase.from('deliveries').update({ delivery_photo_url: urlData.publicUrl }).eq('id', activeDelivery.id);
-    toast.success(t.common.success);
-  };
-
   const updateDeliveryStatus = async (newStatus: string) => {
     if (!activeDelivery || !user || !driverProfile) return;
-
-    // For delivered status, require delivery photo
-    if (newStatus === 'delivered' && !deliveryPhotoUrl && !activeDelivery.delivery_photo_url) {
-      toast.error(t.proofOfDelivery?.photoRequired || 'Delivery photo required');
-      return;
-    }
 
     const updates: any = { status: newStatus };
     if (newStatus === 'picked_up') updates.picked_up_at = new Date().toISOString();
@@ -342,7 +300,6 @@ export default function DriverDashboard() {
       }));
       setActiveDelivery(null);
       setStoreProfile(null);
-      setDeliveryPhotoUrl(null);
       setDriverStatus('online');
       toast.success(t.delivery.delivered);
     } else {
@@ -668,32 +625,11 @@ export default function DriverDashboard() {
                 </Button>
               )}
 
-              {/* Proof of delivery */}
-              {activeDelivery.status === 'en_route' && (
-                <div className="space-y-2">
-                  {!isWithin50m && !deliveryPhotoUrl && !activeDelivery.delivery_photo_url && (
-                    <p className="text-xs text-warning text-center">{t.proofOfDelivery?.tooFar || 'You must be within 50m of the customer.'}</p>
-                  )}
-                  {(isWithin50m || deliveryPhotoUrl || activeDelivery.delivery_photo_url) && (
-                    <label className="flex items-center justify-center gap-2 w-full h-12 rounded-2xl border-2 border-dashed border-accent cursor-pointer hover:bg-accent/5">
-                      <Camera className="w-4 h-4 text-accent" />
-                      <span className="text-sm font-medium text-accent">
-                        {deliveryPhotoUrl || activeDelivery.delivery_photo_url
-                          ? '✓ ' + t.common.success
-                          : (t.proofOfDelivery?.takePhoto || 'Take Delivery Photo')}
-                      </span>
-                      <input type="file" accept="image/*" capture="environment" className="hidden" onChange={handleDeliveryPhoto} />
-                    </label>
-                  )}
-                </div>
-              )}
-
               {/* Status action */}
               {statusActions[activeDelivery.status] && (
                 <Button
                   onClick={() => updateDeliveryStatus(statusActions[activeDelivery.status].next)}
                   className="w-full h-14 text-base font-black rounded-2xl"
-                  disabled={activeDelivery.status === 'en_route' && !deliveryPhotoUrl && !activeDelivery.delivery_photo_url}
                 >
                   {statusActions[activeDelivery.status].label}
                 </Button>
