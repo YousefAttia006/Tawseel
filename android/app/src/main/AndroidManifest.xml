@@ -38,4 +38,16 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!--
+      Location — required for navigator.geolocation in the Capacitor WebView.
+      ACCESS_FINE_LOCATION enables the HTML5 Geolocation API with GPS-grade precision
+      (pickup/drop-off geofence, Rider-to-Store distance, route evidence).
+      ACCESS_COARSE_LOCATION is the fallback when GPS is unavailable.
+      Neither is declared as maxSdkVersion so the runtime permission dialog appears
+      on every Android version we target (minSdk 24 / targetSdk 36).
+      Background location is NOT declared here; see design note in Phase 7.
+    -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 </manifest>

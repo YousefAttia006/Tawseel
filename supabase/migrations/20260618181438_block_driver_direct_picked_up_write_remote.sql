@@ -1,0 +1,3 @@
+-- Remote stub: applied via Supabase MCP at 20260618181438.
+-- Local SQL definition: supabase/migrations/20260619000000_block_driver_direct_picked_up_write.sql
+-- Do not re-apply. Remote schema already contains this change.

@@ -1,0 +1,3 @@
+-- Remote stub: applied via Supabase MCP at 20260618181731.
+-- Local SQL definition: supabase/migrations/20260619010000_delivery_lifecycle_columns.sql
+-- Do not re-apply. Remote schema already contains this change.
