@@ -45,6 +45,8 @@ supabase/.branches/
 ios/App/Pods/
 ios/App/.build/
 ios/App/DerivedData/
+ios/build/
+ios/App/App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
 android/.gradle/
 android/app/build/
 
