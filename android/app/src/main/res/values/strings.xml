@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Tawseel</string>
+    <string name="title_activity_main">Tawseel</string>
+    <string name="package_name">com.tawseel.delivery</string>
+    <string name="custom_url_scheme">com.tawseel.delivery</string>
+</resources>

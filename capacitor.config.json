@@ -1,0 +1,24 @@
+{
+  "appId": "com.tawseel.delivery",
+  "appName": "Tawseel",
+  "webDir": "dist",
+  "plugins": {
+    "ScreenOrientation": {
+      "lockOrientation": "portrait"
+    },
+    "Keyboard": {
+      "resize": "body"
+    },
+    "FirebaseAuthentication": {
+      "skipNativeAuth": false,
+      "providers": ["phone"]
+    }
+  },
+  "ios": {
+    "contentInset": "never",
+    "backgroundColor": "#00C878"
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}

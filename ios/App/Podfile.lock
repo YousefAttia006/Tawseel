@@ -1,0 +1,16 @@
+PODS:
+  - Paymob (1.5.2)
+
+DEPENDENCIES:
+  - Paymob
+
+SPEC REPOS:
+  trunk:
+    - Paymob
+
+SPEC CHECKSUMS:
+  Paymob: e7dcf9ac3ae3eac95359dc643da2cc3e46deb2a8
+
+PODFILE CHECKSUM: 86de9e39f821765c0f0f171fb5075fd638acc4d8
+
+COCOAPODS: 1.14.3

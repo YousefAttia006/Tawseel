@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cat \"/Users/yousef/Claude Code websites/Tawseel-Application-main/CLAUDE.md\" 2>/dev/null | jq -Rs '{systemMessage: (\"CLAUDE.md loaded:\\n\" + .)}' || true",
+            "statusMessage": "Loading Tawseel project context..."
+          }
+        ]
+      }
+    ]
+  }
+}

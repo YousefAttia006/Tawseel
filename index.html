@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="theme-color" content="#00C878" />
+    <title>Tawseel | توصيل</title>
+    <meta name="description" content="Tawseel - B2B Last-Mile Delivery" />
+    <style>
+      #splash {
+        position: fixed; inset: 0; z-index: 9999;
+        background: #00C878;
+        display: flex; align-items: center; justify-content: center;
+        transition: opacity 0.35s ease, visibility 0.35s ease;
+      }
+      #splash.hide { opacity: 0; visibility: hidden; }
+      #splash img { width: 200px; height: 200px; object-fit: contain; }
+    </style>
+    <meta name="author" content="Tawseel" />
+
+    <meta property="og:title" content="Tawseel" />
+    <meta property="og:description" content="Tawseel - Delivery Application" />
+    <meta property="og:type" content="website" />
+  </head>
+
+  <body>
+    <!-- Branded splash — shown until React mounts -->
+    <div id="splash">
+      <img src="/logo.svg" alt="Tawseel" />
+    </div>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+    <script>
+      // Hide splash once React has rendered
+      document.addEventListener('DOMContentLoaded', function() {
+        var splash = document.getElementById('splash');
+        var observer = new MutationObserver(function() {
+          if (document.getElementById('root').children.length > 0) {
+            setTimeout(function() { splash.classList.add('hide'); }, 300);
+            observer.disconnect();
+          }
+        });
+        observer.observe(document.getElementById('root'), { childList: true });
+        // Safety fallback
+        setTimeout(function() { splash.classList.add('hide'); }, 3000);
+      });
+    </script>
+  </body>
+</html>

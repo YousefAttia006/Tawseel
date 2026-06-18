@@ -1,0 +1,53 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+build/
+
+# Editor
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# macOS
+.DS_Store
+*.p8
+
+# Environment variables (NEVER commit these — they contain secrets)
+.env
+.env.local
+.env.*.local
+.env.*
+!.env.example
+
+# Supabase local dev (contains service-role keys)
+supabase/.temp/
+supabase/.branches/
+.supabase/
+
+# Capacitor / iOS / Android build artifacts
+ios/App/Pods/
+ios/App/.build/
+ios/App/DerivedData/
+android/.gradle/
+android/app/build/
+
+# Auth key (Apple Push Notifications private key)
+*.p8
+AuthKey_*.p8

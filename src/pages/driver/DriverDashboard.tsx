@@ -1,0 +1,742 @@
+import { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useLanguage } from '@/i18n/LanguageContext';
+import { useAuth } from '@/hooks/useAuth';
+import { supabase } from '@/integrations/supabase/client';
+
+import { BottomNav, driverNavItems } from '@/components/BottomNav';
+import { GoogleMapView } from '@/components/GoogleMap';
+
+import { NotificationBell } from '@/components/NotificationBell';
+import { ChatSheet } from '@/components/ChatSheet';
+import { Button } from '@/components/ui/button';
+import { sendOrderStatusNotification } from '@/hooks/useNotifications';
+import { unlockAudio, playOrderNotification } from '@/lib/orderSound';
+import { MapPin, Bike, Wallet, Package, Star, Lock, Phone, Camera, Navigation, Banknote, MessageCircle } from 'lucide-react';
+
+// Numeric-only order ID: first 8 hex chars of UUID parsed as int % 100000000, zero-padded
+const numericId = (id: string) => {
+  const hex = id.replace(/-/g, '').slice(0, 8);
+  return (parseInt(hex, 16) % 100000000).toString().padStart(8, '0');
+};
+const supportWhatsApp = (orderId: string) =>
+  `https://wa.me/201055330021?text=${encodeURIComponent(`Support needed for Order #${numericId(orderId)}`)}`;
+
+import { motion, AnimatePresence } from 'framer-motion';
+import { cn } from '@/lib/utils';
+import { toast } from 'sonner';
+
+/** Opens Google Maps app → Apple Maps → web browser as fallback */
+function openNativeMaps(lat: number, lng: number) {
+  const googleMapsApp = `comgooglemaps://?daddr=${lat},${lng}&directionsmode=driving`;
+  const appleMaps = `maps://?daddr=${lat},${lng}&dirflg=d`;
+  const googleMapsWeb = `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=driving`;
+
+  // Try Google Maps app (comgooglemaps://) — _system tells Capacitor to use the OS handler
+  const link = document.createElement('a');
+  link.href = googleMapsApp;
+  link.target = '_system';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+
+  // Fallback: if still visible after 800ms, Google Maps isn't installed → try Apple Maps
+  const start = Date.now();
+  setTimeout(() => {
+    if (document.visibilityState !== 'hidden' && Date.now() - start < 1500) {
+      window.open(appleMaps, '_system');
+      setTimeout(() => {
+        if (document.visibilityState !== 'hidden') {
+          window.open(googleMapsWeb, '_system');
+        }
+      }, 500);
+    }
+  }, 800);
+}
+
+export default function DriverDashboard() {
+  const { t, lang } = useLanguage();
+  const { user, loading: authLoading } = useAuth();
+  const navigate = useNavigate();
+  const [driverStatus, setDriverStatus] = useState<'offline' | 'online' | 'on_delivery' | 'on_break'>('offline');
+  const [driverProfile, setDriverProfile] = useState<any>(null);
+  const [pendingRequests, setPendingRequests] = useState<any[]>([]);
+  const [activeDelivery, setActiveDelivery] = useState<any>(null);
+  const [storeProfile, setStoreProfile] = useState<any>(null);
+  const [gateLoading, setGateLoading] = useState(true);
+  const [deliveryPhotoUrl, setDeliveryPhotoUrl] = useState<string | null>(null);
+  const [isWithin50m, setIsWithin50m] = useState(false);
+  const prevPendingCountRef = useRef(0);
+
+  // Play sound when new orders arrive while driver is online
+  useEffect(() => {
+    if (pendingRequests.length > prevPendingCountRef.current) {
+      playOrderNotification();
+    }
+    prevPendingCountRef.current = pendingRequests.length;
+  }, [pendingRequests]);
+
+  useEffect(() => {
+    if (!user) return;
+    const check = async () => {
+      const { data: profile } = await supabase.from('driver_profiles')
+        .select('*').eq('user_id', user.id).maybeSingle();
+      if (!profile || !profile.onboarding_completed) {
+        navigate('/driver/onboarding', { replace: true }); return;
+      }
+      if (profile.approval_status !== 'approved') {
+        navigate('/driver/status', { replace: true }); return;
+      }
+      const { data: payout } = await supabase.from('driver_payout_methods')
+        .select('id').eq('driver_user_id', user.id).maybeSingle();
+      if (!payout) {
+        navigate('/driver/payout', { replace: true }); return;
+      }
+      setDriverProfile(profile);
+      setDriverStatus((profile.driver_status || (profile.is_online ? 'online' : 'offline')) as any);
+      setGateLoading(false);
+    };
+    check();
+  }, [user, authLoading, navigate]);
+
+  // Fetch active delivery + store info
+  useEffect(() => {
+    if (!user || gateLoading) return;
+    supabase.from('deliveries').select('*')
+      .eq('driver_user_id', user.id)
+      .not('status', 'in', '("delivered","cancelled")')
+      .maybeSingle()
+      .then(async ({ data }) => {
+        if (data) {
+          setActiveDelivery(data);
+          setDriverStatus('on_delivery');
+          const { data: sp } = await supabase.from('store_profiles')
+            .select('store_name, phone').eq('user_id', data.store_user_id).maybeSingle();
+          if (sp) setStoreProfile(sp);
+        }
+      });
+  }, [user, gateLoading]);
+
+  // Realtime listener for active delivery cancellation
+  useEffect(() => {
+    if (!activeDelivery) return;
+    const channel = supabase
+      .channel(`active-delivery-${activeDelivery.id}`)
+      .on('postgres_changes', {
+        event: 'UPDATE', schema: 'public', table: 'deliveries',
+        filter: `id=eq.${activeDelivery.id}`
+      }, (payload: any) => {
+        const updated = payload.new;
+        if (updated.status === 'cancelled') {
+          setActiveDelivery(null);
+          setStoreProfile(null);
+          setDriverStatus('online');
+          toast.error(t.cancellation?.storeCancelledBody || 'The store cancelled the order.');
+        } else {
+          setActiveDelivery(updated);
+        }
+      })
+      .subscribe();
+    return () => { supabase.removeChannel(channel); };
+  }, [activeDelivery?.id]);
+
+  // Check proximity to dropoff for proof of delivery
+  useEffect(() => {
+    if (!activeDelivery || activeDelivery.status !== 'en_route') return;
+    if (!activeDelivery.dropoff_lat || !activeDelivery.dropoff_lng) return;
+
+    const checkProximity = () => {
+      navigator.geolocation.getCurrentPosition((pos) => {
+        const R = 6371e3;
+        const lat1 = pos.coords.latitude * Math.PI / 180;
+        const lat2 = activeDelivery.dropoff_lat * Math.PI / 180;
+        const dLat = (activeDelivery.dropoff_lat - pos.coords.latitude) * Math.PI / 180;
+        const dLng = (activeDelivery.dropoff_lng - pos.coords.longitude) * Math.PI / 180;
+        const a = Math.sin(dLat/2)**2 + Math.cos(lat1)*Math.cos(lat2)*Math.sin(dLng/2)**2;
+        const d = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+        setIsWithin50m(d <= 50);
+      });
+    };
+    checkProximity();
+    const interval = setInterval(checkProximity, 10000);
+    return () => clearInterval(interval);
+  }, [activeDelivery]);
+
+  // Realtime delivery requests
+  useEffect(() => {
+    if (driverStatus !== 'online' || !user || !driverProfile) return;
+    const fetchPending = async () => {
+      const { data } = await supabase.from('deliveries')
+        .select('*')
+        .eq('status', 'finding_driver')
+        .eq('vehicle_type', driverProfile.vehicle_type)
+        .is('driver_user_id', null)
+        .limit(5);
+      if (data) setPendingRequests(data);
+    };
+    fetchPending();
+    const channel = supabase
+      .channel('driver-requests')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'deliveries' }, () => { fetchPending(); })
+      .subscribe();
+    return () => { supabase.removeChannel(channel); };
+  }, [driverStatus, user, driverProfile]);
+
+  // Location tracking while online/on delivery
+  useEffect(() => {
+    if (!user || (driverStatus !== 'online' && driverStatus !== 'on_delivery')) return;
+    const watchId = navigator.geolocation.watchPosition(async (pos) => {
+      await supabase.from('driver_profiles').update({
+        current_lat: pos.coords.latitude,
+        current_lng: pos.coords.longitude,
+        last_active_at: new Date().toISOString(),
+      }).eq('user_id', user.id);
+
+      if (activeDelivery) {
+        await supabase.from('driver_locations').insert({
+          driver_user_id: user.id,
+          delivery_id: activeDelivery.id,
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+        });
+      }
+    }, () => {}, { enableHighAccuracy: true, maximumAge: 10000 });
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [user, driverStatus, activeDelivery]);
+
+  const isTrialExpired = driverProfile && driverProfile.trial_deliveries_completed >= 10;
+  const isBalanceLocked = isTrialExpired && driverProfile.balance <= 0;
+
+  const changeStatus = async (newStatus: 'online' | 'offline' | 'on_break') => {
+    if (!user || !driverProfile) return;
+    if (isBalanceLocked && newStatus === 'online') {
+      toast.error(t.driver.balanceLocked);
+      return;
+    }
+    // Unlock audio context on user gesture so sounds work on iOS
+    if (newStatus === 'online') unlockAudio();
+    const isOnline = newStatus === 'online';
+    await supabase.from('driver_profiles').update({
+      is_online: isOnline,
+      driver_status: newStatus,
+    }).eq('user_id', user.id);
+    setDriverStatus(newStatus);
+  };
+
+  const acceptDelivery = async (deliveryId: string) => {
+    if (!user) return;
+    const req = pendingRequests.find(r => r.id === deliveryId);
+    if (!req) return;
+
+    // Fetch store profile first so it's ready when the card appears
+    const { data: sp } = await supabase.from('store_profiles')
+      .select('store_name, phone').eq('user_id', req.store_user_id).maybeSingle();
+    if (sp) setStoreProfile(sp);
+
+    // Optimistic update — show accepted state immediately, no flash
+    const optimistic = { ...req, driver_user_id: user.id, status: 'driver_accepted', accepted_at: new Date().toISOString() };
+    setPendingRequests([]);
+    setActiveDelivery(optimistic);
+    setDriverStatus('on_delivery');
+
+    const { error } = await supabase.from('deliveries')
+      .update({ driver_user_id: user.id, status: 'driver_accepted', accepted_at: new Date().toISOString() })
+      .eq('id', deliveryId)
+      .eq('status', 'finding_driver');
+
+    if (error) {
+      // Revert — order was already taken by another driver
+      setActiveDelivery(null);
+      setStoreProfile(null);
+      setDriverStatus('online');
+      setPendingRequests(prev => [...prev, req]);
+      toast.error(t.driver?.orderTaken || 'Order already taken. Try another.');
+      return;
+    }
+
+    await supabase.from('driver_profiles').update({ driver_status: 'on_delivery' }).eq('user_id', user.id);
+    await sendOrderStatusNotification(optimistic, 'driver_accepted', t.cancellation);
+    toast.success(t.delivery.accepted);
+  };
+
+  const handleDeliveryPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !activeDelivery || !user) return;
+    const path = `delivery-proofs/${activeDelivery.id}/${Date.now()}.jpg`;
+    const { error } = await supabase.storage.from('driver-documents').upload(path, file);
+    if (error) { toast.error(t.common.error); return; }
+    const { data: urlData } = supabase.storage.from('driver-documents').getPublicUrl(path);
+    setDeliveryPhotoUrl(urlData.publicUrl);
+    await supabase.from('deliveries').update({ delivery_photo_url: urlData.publicUrl }).eq('id', activeDelivery.id);
+    toast.success(t.common.success);
+  };
+
+  const updateDeliveryStatus = async (newStatus: string) => {
+    if (!activeDelivery || !user || !driverProfile) return;
+
+    // For delivered status, require delivery photo
+    if (newStatus === 'delivered' && !deliveryPhotoUrl && !activeDelivery.delivery_photo_url) {
+      toast.error(t.proofOfDelivery?.photoRequired || 'Delivery photo required');
+      return;
+    }
+
+    const updates: any = { status: newStatus };
+    if (newStatus === 'picked_up') updates.picked_up_at = new Date().toISOString();
+    if (newStatus === 'delivered') {
+      updates.delivered_at = new Date().toISOString();
+      const isTrial = driverProfile.trial_deliveries_completed < 10;
+      const commission = isTrial ? 0 : driverProfile.commission_per_delivery;
+      updates.commission_amount = commission;
+    }
+
+    // Optimistic update — apply immediately so UI doesn't lag
+    setActiveDelivery((prev: any) => ({ ...prev, ...updates }));
+
+    await supabase.from('deliveries').update(updates).eq('id', activeDelivery.id);
+
+    // Play sound and notify store when driver arrives at pickup
+    if (newStatus === 'arriving_pickup') {
+      playOrderNotification();
+    }
+
+    // Record status history
+    await supabase.from('order_status_history').insert({
+      delivery_id: activeDelivery.id,
+      status: newStatus,
+      changed_by: user.id,
+    });
+
+    // Send notification
+    await sendOrderStatusNotification(activeDelivery, newStatus, t.cancellation);
+
+    if (newStatus === 'delivered') {
+      const isTrial = driverProfile.trial_deliveries_completed < 10;
+      const commission = isTrial ? 0 : driverProfile.commission_per_delivery;
+      const newBalance = driverProfile.balance - commission;
+      const newTrialCount = driverProfile.trial_deliveries_completed + 1;
+      const newTotalDeliveries = (driverProfile.total_deliveries || 0) + 1;
+
+      await supabase.from('driver_profiles').update({
+        balance: newBalance,
+        trial_deliveries_completed: newTrialCount,
+        total_deliveries: newTotalDeliveries,
+        driver_status: 'online',
+        is_online: true,
+      }).eq('user_id', user.id);
+
+      if (commission > 0) {
+        await supabase.from('driver_balance_transactions').insert({
+          driver_user_id: user.id,
+          type: 'commission',
+          amount: -commission,
+          delivery_id: activeDelivery.id,
+          description: t.admin.commissionForDelivery,
+        });
+      }
+
+      setDriverProfile((prev: any) => ({
+        ...prev,
+        balance: newBalance,
+        trial_deliveries_completed: newTrialCount,
+        total_deliveries: newTotalDeliveries,
+      }));
+      setActiveDelivery(null);
+      setStoreProfile(null);
+      setDeliveryPhotoUrl(null);
+      setDriverStatus('online');
+      toast.success(t.delivery.delivered);
+    } else {
+      setActiveDelivery((prev) => prev ? { ...prev, ...updates } : prev);
+    }
+  };
+
+  const statusActions: Record<string, { label: string; next: string }> = {
+    driver_accepted: { label: t.driver.arrivedPickup, next: 'arriving_pickup' },
+    arriving_pickup: { label: t.driver.pickedUp, next: 'picked_up' },
+    picked_up: { label: t.driver.arrivedDropoff, next: 'en_route' },
+    en_route: { label: t.driver.delivered, next: 'delivered' },
+  };
+
+  if (gateLoading) {
+    return (
+      <div className="min-h-[100dvh] flex items-center justify-center bg-background">
+        <div className="animate-pulse-dot w-4 h-4 rounded-full bg-accent" />
+      </div>
+    );
+  }
+
+  const trialRemaining = driverProfile ? Math.max(0, 10 - driverProfile.trial_deliveries_completed) : 10;
+
+  const statusColors: Record<string, string> = {
+    online: 'text-accent',
+    offline: 'text-muted-foreground',
+    on_delivery: 'text-primary',
+    on_break: 'text-warning',
+  };
+
+  const statusLabels: Record<string, string> = {
+    online: t.driverStatus?.online || 'Online',
+    offline: t.driverStatus?.offline || 'Offline',
+    on_delivery: t.driverStatus?.onDelivery || 'On Delivery',
+    on_break: t.driverStatus?.onBreak || 'Taking a Break',
+  };
+
+  return (
+    <div className="min-h-[100dvh] bg-background pb-nav safe-top flex flex-col">
+      <div className="px-5 pt-6 pb-3 flex items-center justify-between">
+        <div>
+          <h1 className="text-2xl font-bold">{t.app.name}</h1>
+          <p className={cn('text-xs font-semibold', statusColors[driverStatus])}>
+            {statusLabels[driverStatus]}
+          </p>
+        </div>
+        <NotificationBell />
+      </div>
+
+      {/* Stats Row */}
+      {driverProfile && (
+        <div className="px-5 mb-4 grid grid-cols-4 gap-2">
+          {[
+            { icon: Package, label: t.driver.totalDeliveries, value: driverProfile.total_deliveries || 0 },
+            { icon: Star, label: t.driver.trialRemaining, value: `${trialRemaining}/10` },
+            { icon: Wallet, label: t.driver.balance, value: `${driverProfile.balance}` },
+            { icon: Star, label: t.admin.driverRating, value: driverProfile.rating?.toFixed(1) || '5.0' },
+          ].map(({ icon: Icon, label, value }) => (
+            <div key={label} className="bg-card rounded-xl p-2.5 border border-border text-center">
+              <Icon className="w-4 h-4 mx-auto mb-1 text-muted-foreground" />
+              <p className="text-lg font-bold">{value}</p>
+              <p className="text-[9px] text-muted-foreground leading-tight">{label}</p>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Balance Locked Banner */}
+      {isBalanceLocked && (
+        <div className="mx-5 mb-4 bg-destructive/10 border border-destructive/30 rounded-xl p-4 space-y-3">
+          <div className="flex items-center gap-3">
+            <Lock className="w-5 h-5 text-destructive flex-shrink-0" />
+            <div>
+              <p className="text-sm font-semibold">{t.driver.trialComplete}</p>
+              <p className="text-xs text-muted-foreground">{t.driver.balanceLocked}</p>
+            </div>
+          </div>
+          <Button onClick={() => navigate('/driver/wallet')} className="w-full h-10 font-bold rounded-xl text-sm">
+            {t.driver.topUp}
+          </Button>
+        </div>
+      )}
+
+      {/* ── PENDING ORDER CARDS (shown above map when orders available) ── */}
+      <AnimatePresence>
+        {!activeDelivery && driverStatus === 'online' && pendingRequests.length > 0 && (
+          <motion.div
+            initial={{ opacity: 0, y: -10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -10 }}
+            className="px-4 mb-3"
+          >
+            <p className="text-xs font-bold text-accent uppercase tracking-widest mb-2 flex items-center gap-1.5">
+              <Bike className="w-3.5 h-3.5" />
+              {pendingRequests.length} {pendingRequests.length === 1
+                ? (lang === 'ar' ? 'طلب جديد' : 'New Order')
+                : (lang === 'ar' ? 'طلبات جديدة' : 'New Orders')}
+            </p>
+
+            <div className="space-y-4 max-h-[58vh] overflow-y-auto pb-1">
+              {pendingRequests.map((req) => (
+                <motion.div
+                  key={req.id}
+                  initial={{ opacity: 0, scale: 0.97 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.97 }}
+                  className="bg-card rounded-3xl border-2 border-accent/25 shadow-md overflow-hidden"
+                >
+                  {/* Header strip */}
+                  <div className="flex items-center justify-between px-4 py-2.5 bg-accent/8 border-b border-accent/15">
+                    <span className="text-[11px] font-mono font-bold text-accent tracking-widest">#{numericId(req.id)}</span>
+                    <span className={cn(
+                      'text-xs font-black px-3 py-0.5 rounded-full',
+                      req.cash_amount > 0
+                        ? 'bg-warning/20 text-warning'
+                        : 'bg-primary/15 text-primary'
+                    )}>
+                      {req.cash_amount > 0
+                        ? (lang === 'ar' ? '💵 كاش' : '💵 CASH')
+                        : (lang === 'ar' ? '💳 أونلاين' : '💳 ONLINE')}
+                    </span>
+                  </div>
+
+                  {/* Addresses */}
+                  <div className="px-4 pt-3 pb-2 space-y-3">
+                    <div className="flex items-start gap-3">
+                      <div className="w-3 h-3 rounded-full bg-accent shrink-0 mt-1" />
+                      <div>
+                        <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-0.5">
+                          {lang === 'ar' ? 'الاستلام' : 'Pickup'}
+                        </p>
+                        <p className="text-sm font-semibold leading-snug">{req.pickup_address}</p>
+                      </div>
+                    </div>
+                    <div className="flex items-start gap-3">
+                      <div className="w-3 h-3 rounded-full bg-destructive shrink-0 mt-1" />
+                      <div>
+                        <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-0.5">
+                          {lang === 'ar' ? 'التوصيل' : 'Dropoff'}
+                        </p>
+                        <p className="text-sm font-semibold leading-snug">{req.dropoff_address}</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Money row */}
+                  <div className="mx-4 border-t border-border my-1" />
+                  <div className="px-4 py-3 flex gap-3">
+                    {req.cash_amount > 0 && (
+                      <div className="flex-1 bg-warning/10 rounded-2xl p-3 text-center border border-warning/20">
+                        <p className="text-[10px] font-bold text-warning uppercase tracking-wide mb-0.5">
+                          {lang === 'ar' ? 'تحصيل كاش' : 'Cash to Collect'}
+                        </p>
+                        <p className="text-2xl font-black text-warning leading-none">{req.cash_amount}</p>
+                        <p className="text-xs text-warning font-semibold">{t.common.egp}</p>
+                      </div>
+                    )}
+                    <div className="flex-1 bg-primary/10 rounded-2xl p-3 text-center border border-primary/20">
+                      <p className="text-[10px] font-bold text-primary uppercase tracking-wide mb-0.5">
+                        {lang === 'ar' ? 'ربحك' : 'Your Profit'}
+                      </p>
+                      <p className="text-2xl font-black text-primary leading-none">
+                        {Math.max(0, (req.cash_amount || 0) - 5)}
+                      </p>
+                      <p className="text-xs text-primary font-semibold">{t.common.egp}</p>
+                    </div>
+                  </div>
+
+                  {req.notes && (
+                    <p className="px-4 pb-2 text-xs text-muted-foreground">{req.notes}</p>
+                  )}
+
+                  {/* Accept / Reject */}
+                  <div className="px-4 pb-4 flex gap-3">
+                    <Button
+                      variant="outline"
+                      className="flex-1 h-13 font-bold rounded-2xl text-destructive border-destructive/30 hover:bg-destructive/5"
+                      onClick={() => setPendingRequests(prev => prev.filter(r => r.id !== req.id))}
+                    >
+                      {lang === 'ar' ? 'رفض' : t.driver.reject}
+                    </Button>
+                    <Button
+                      className="flex-1 h-13 font-black rounded-2xl bg-accent hover:bg-accent/90 text-accent-foreground text-base"
+                      onClick={() => acceptDelivery(req.id)}
+                    >
+                      {lang === 'ar' ? 'قبول الطلب' : 'Accept'}
+                    </Button>
+                  </div>
+                </motion.div>
+              ))}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* ── ACTIVE DELIVERY CARD (above map) ── */}
+      <AnimatePresence>
+        {activeDelivery && (
+          <motion.div
+            initial={{ opacity: 0, y: -10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -10 }}
+            className="mx-4 mb-3 bg-card rounded-3xl border-2 border-primary/25 shadow-md overflow-hidden"
+          >
+            {/* Header strip */}
+            <div className="flex items-center justify-between px-4 py-2.5 bg-primary/8 border-b border-primary/15">
+              <span className="text-[11px] font-mono font-bold text-primary tracking-widest">#{numericId(activeDelivery.id)}</span>
+              <span className={cn(
+                'text-xs font-black px-3 py-0.5 rounded-full',
+                activeDelivery.cash_amount > 0
+                  ? 'bg-warning/20 text-warning'
+                  : 'bg-primary/15 text-primary'
+              )}>
+                {activeDelivery.cash_amount > 0
+                  ? (lang === 'ar' ? '💵 كاش' : '💵 CASH')
+                  : (lang === 'ar' ? '💳 أونلاين' : '💳 ONLINE')}
+              </span>
+            </div>
+
+            <div className="p-4 space-y-3">
+              {/* Addresses */}
+              <div className="space-y-2">
+                <div className="flex items-start gap-3">
+                  <div className="w-3 h-3 rounded-full bg-accent shrink-0 mt-1" />
+                  <div>
+                    <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-0.5">
+                      {lang === 'ar' ? 'الاستلام' : 'Pickup'}
+                    </p>
+                    <p className="text-sm font-semibold leading-snug">{activeDelivery.pickup_address}</p>
+                  </div>
+                </div>
+                <div className="flex items-start gap-3">
+                  <div className="w-3 h-3 rounded-full bg-destructive shrink-0 mt-1" />
+                  <div>
+                    <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-0.5">
+                      {lang === 'ar' ? 'التوصيل' : 'Dropoff'}
+                    </p>
+                    <p className="text-sm font-semibold leading-snug">{activeDelivery.dropoff_address}</p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Money row */}
+              <div className="flex gap-3">
+                {activeDelivery.cash_amount > 0 && (
+                  <div className="flex-1 bg-warning/10 rounded-2xl p-3 text-center border border-warning/20">
+                    <p className="text-[10px] font-bold text-warning uppercase tracking-wide mb-0.5">
+                      {lang === 'ar' ? 'تحصيل كاش' : 'Collect Cash'}
+                    </p>
+                    <p className="text-xl font-black text-warning leading-none">{activeDelivery.cash_amount}</p>
+                    <p className="text-xs text-warning font-semibold">{t.common.egp}</p>
+                  </div>
+                )}
+                <div className="flex-1 bg-primary/10 rounded-2xl p-3 text-center border border-primary/20">
+                  <p className="text-[10px] font-bold text-primary uppercase tracking-wide mb-0.5">
+                    {lang === 'ar' ? 'ربحك' : 'Your Profit'}
+                  </p>
+                  <p className="text-xl font-black text-primary leading-none">
+                    {Math.max(0, (activeDelivery.cash_amount || 0) - 5)}
+                  </p>
+                  <p className="text-xs text-primary font-semibold">{t.common.egp}</p>
+                </div>
+              </div>
+
+              {activeDelivery.notes && (
+                <p className="text-xs text-muted-foreground bg-secondary rounded-xl px-3 py-2">{activeDelivery.notes}</p>
+              )}
+
+              {/* Store contact — always visible once order accepted */}
+              {storeProfile && (
+                <div className="flex items-center gap-2 border-t border-border pt-2">
+                  <div className="flex-1 min-w-0">
+                    <p className="text-[10px] text-muted-foreground">{lang === 'ar' ? 'المتجر' : 'Store'}</p>
+                    <p className="text-xs font-semibold truncate">{storeProfile.store_name}</p>
+                    {storeProfile.phone && <p className="text-[10px] text-muted-foreground">{storeProfile.phone}</p>}
+                  </div>
+                  {storeProfile.phone && (
+                    <a href={`tel:${storeProfile.phone}`}>
+                      <Button size="icon" variant="outline" className="rounded-full h-9 w-9 shrink-0">
+                        <Phone className="w-4 h-4" />
+                      </Button>
+                    </a>
+                  )}
+                  <ChatSheet deliveryId={activeDelivery.id} otherUserName={storeProfile.store_name} />
+                </div>
+              )}
+
+              {/* Customer contact — only visible after picked up */}
+              {activeDelivery.customer_phone && ['picked_up', 'en_route'].includes(activeDelivery.status) && (
+                <div className="flex items-center gap-2 border-t border-border pt-2">
+                  <div className="flex-1 min-w-0">
+                    <p className="text-[10px] text-muted-foreground">{lang === 'ar' ? 'العميل' : 'Customer'}</p>
+                    <p className="text-xs font-semibold">{activeDelivery.customer_phone}</p>
+                  </div>
+                  <a href={`tel:${activeDelivery.customer_phone}`}>
+                    <Button size="icon" variant="outline" className="rounded-full h-9 w-9 shrink-0">
+                      <Phone className="w-4 h-4" />
+                    </Button>
+                  </a>
+                </div>
+              )}
+
+              {/* Navigate buttons */}
+              {['driver_accepted', 'arriving_pickup'].includes(activeDelivery.status) && activeDelivery.pickup_lat && (
+                <Button
+                  variant="outline"
+                  className="w-full h-12 font-bold rounded-2xl gap-2 border-accent text-accent hover:bg-accent/10"
+                  onClick={() => openNativeMaps(activeDelivery.pickup_lat, activeDelivery.pickup_lng)}
+                >
+                  <Navigation className="w-4 h-4" />
+                  {lang === 'ar' ? 'اتجه للمتجر' : t.driver.navigateToStore}
+                </Button>
+              )}
+              {['picked_up', 'en_route'].includes(activeDelivery.status) && activeDelivery.dropoff_lat && (
+                <Button
+                  variant="outline"
+                  className="w-full h-12 font-bold rounded-2xl gap-2 border-primary text-primary hover:bg-primary/10"
+                  onClick={() => openNativeMaps(activeDelivery.dropoff_lat, activeDelivery.dropoff_lng)}
+                >
+                  <Navigation className="w-4 h-4" />
+                  {lang === 'ar' ? 'اتجه للعميل' : t.driver.navigateToCustomer}
+                </Button>
+              )}
+
+              {/* Proof of delivery */}
+              {activeDelivery.status === 'en_route' && (
+                <div className="space-y-2">
+                  {!isWithin50m && !deliveryPhotoUrl && !activeDelivery.delivery_photo_url && (
+                    <p className="text-xs text-warning text-center">{t.proofOfDelivery?.tooFar || 'You must be within 50m of the customer.'}</p>
+                  )}
+                  {(isWithin50m || deliveryPhotoUrl || activeDelivery.delivery_photo_url) && (
+                    <label className="flex items-center justify-center gap-2 w-full h-12 rounded-2xl border-2 border-dashed border-accent cursor-pointer hover:bg-accent/5">
+                      <Camera className="w-4 h-4 text-accent" />
+                      <span className="text-sm font-medium text-accent">
+                        {deliveryPhotoUrl || activeDelivery.delivery_photo_url
+                          ? '✓ ' + t.common.success
+                          : (t.proofOfDelivery?.takePhoto || 'Take Delivery Photo')}
+                      </span>
+                      <input type="file" accept="image/*" capture="environment" className="hidden" onChange={handleDeliveryPhoto} />
+                    </label>
+                  )}
+                </div>
+              )}
+
+              {/* Status action */}
+              {statusActions[activeDelivery.status] && (
+                <Button
+                  onClick={() => updateDeliveryStatus(statusActions[activeDelivery.status].next)}
+                  className="w-full h-14 text-base font-black rounded-2xl"
+                  disabled={activeDelivery.status === 'en_route' && !deliveryPhotoUrl && !activeDelivery.delivery_photo_url}
+                >
+                  {statusActions[activeDelivery.status].label}
+                </Button>
+              )}
+
+              {/* Contact Support */}
+              <a href={supportWhatsApp(activeDelivery.id)} target="_blank" rel="noopener noreferrer" className="block">
+                <Button variant="outline" size="sm" className="w-full gap-2 rounded-2xl text-[#25D366] border-[#25D366] hover:bg-[#25D366]/10">
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  {lang === 'ar' ? 'تواصل مع الدعم' : 'Contact Support'}
+                </Button>
+              </a>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+
+      {/* Status Buttons */}
+      {!activeDelivery && (
+        <div className="px-5 mb-4 space-y-2">
+          <div className="grid grid-cols-3 gap-2">
+            {(['online', 'offline', 'on_break'] as const).map(s => (
+              <motion.div key={s} whileTap={{ scale: 0.98 }}>
+                <Button
+                  onClick={() => changeStatus(s)}
+                  disabled={isBalanceLocked && s === 'online'}
+                  variant={driverStatus === s ? 'default' : 'outline'}
+                  className={cn(
+                    'w-full h-12 font-bold rounded-xl text-sm',
+                    driverStatus === s && s === 'online' && 'bg-accent hover:bg-accent/90 text-accent-foreground',
+                    driverStatus === s && s === 'on_break' && 'bg-warning hover:bg-warning/90 text-warning-foreground',
+                  )}
+                >
+                  {statusLabels[s]}
+                </Button>
+              </motion.div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <BottomNav items={driverNavItems} />
+    </div>
+  );
+}
