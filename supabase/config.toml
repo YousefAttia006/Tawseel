@@ -13,4 +13,4 @@ verify_jwt = false
 verify_jwt = false
 
 [functions.bootstrap-admin]
-verify_jwt = false
+verify_jwt = true
