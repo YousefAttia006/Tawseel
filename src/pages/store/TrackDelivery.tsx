@@ -201,6 +201,21 @@ export default function TrackDelivery() {
   const [cancelling, setCancelling] = useState(false);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [cancelMode, setCancelMode] = useState<'refund' | 'credit' | null>(null);
+  const [pickupOtp, setPickupOtp] = useState<string | null>(null);
+
+  // Fetch OTP when driver arrives at pickup
+  useEffect(() => {
+    if (!id || !delivery) return;
+    if (delivery.status !== 'arriving_pickup') { setPickupOtp(null); return; }
+    const fetchOtp = async () => {
+      const { data } = await supabase.from('delivery_otps').select('otp_code').eq('delivery_id', id).maybeSingle();
+      setPickupOtp(data?.otp_code ?? null);
+    };
+    fetchOtp();
+    // Re-fetch every 10s in case OTP rotated
+    const interval = setInterval(fetchOtp, 10000);
+    return () => clearInterval(interval);
+  }, [id, delivery?.status]);
 
   useEffect(() => {
     if (!id) return;
@@ -342,14 +357,6 @@ export default function TrackDelivery() {
     }
   };
 
-  const confirmHandover = async () => {
-    if (!delivery) return;
-    // Uses a SECURITY DEFINER RPC — stores have no UPDATE RLS policy on deliveries,
-    // so a direct .update() here would silently write nothing.
-    const { error } = await supabase.rpc('confirm_store_handover', { p_delivery_id: delivery.id });
-    if (error) toast.error(t.common.error);
-    else toast.success(t.store.handoverConfirmed);
-  };
 
   const submitRating = async () => {
     if (!delivery || !user) return;
@@ -620,14 +627,22 @@ export default function TrackDelivery() {
           </div>
         )}
 
-        {/* Store handover confirmation */}
-        {delivery.status === 'arriving_pickup' && !delivery.store_confirmed_handover && (
-          <Button onClick={confirmHandover} className="w-full h-14 text-base font-bold rounded-xl gap-2">
-            <CheckCircle className="w-5 h-5" />
-            {t.store.confirmHandover}
-          </Button>
+        {/* Pickup OTP — shown to store when driver has arrived */}
+        {delivery.status === 'arriving_pickup' && (
+          <div className="bg-primary/5 border-2 border-primary/20 rounded-2xl p-4 text-center space-y-1">
+            <p className="text-xs font-bold text-primary uppercase tracking-widest">
+              {lang === 'ar' ? 'كود الاستلام — أعطه للسائق' : 'Pickup Code — give this to the driver'}
+            </p>
+            {pickupOtp ? (
+              <p className="text-4xl font-black tracking-[0.35em] text-primary">{pickupOtp}</p>
+            ) : (
+              <p className="text-sm text-muted-foreground animate-pulse">
+                {lang === 'ar' ? 'جارٍ إنشاء الكود...' : 'Generating code…'}
+              </p>
+            )}
+          </div>
         )}
-        {delivery.store_confirmed_handover && delivery.status !== 'delivered' && (
+        {delivery.store_confirmed_handover && delivery.status === 'picked_up' && (
           <div className="flex items-center gap-2 text-accent text-sm font-medium justify-center">
             <CheckCircle className="w-4 h-4" />
             {t.store.handoverConfirmed}

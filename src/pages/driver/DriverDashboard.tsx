@@ -64,6 +64,10 @@ export default function DriverDashboard() {
   const [activeDelivery, setActiveDelivery] = useState<any>(null);
   const [storeProfile, setStoreProfile] = useState<any>(null);
   const [gateLoading, setGateLoading] = useState(true);
+  const [showOtpDialog, setShowOtpDialog] = useState(false);
+  const [otpInput, setOtpInput] = useState('');
+  const [otpError, setOtpError] = useState('');
+  const [otpVerifying, setOtpVerifying] = useState(false);
   const prevPendingCountRef = useRef(0);
 
   // Play sound when new orders arrive while driver is online
@@ -233,6 +237,35 @@ export default function DriverDashboard() {
     await supabase.from('driver_profiles').update({ driver_status: 'on_delivery' }).eq('user_id', user.id);
     await sendOrderStatusNotification(optimistic, 'driver_accepted', t.cancellation);
     toast.success(t.delivery.accepted);
+  };
+
+  const submitPickupOtp = async () => {
+    if (!activeDelivery || !user) return;
+    const code = otpInput.trim();
+    if (code.length !== 6) { setOtpError(lang === 'ar' ? 'الكود 6 أرقام' : 'Enter the 6-digit code'); return; }
+    setOtpVerifying(true);
+    setOtpError('');
+    const { data, error } = await supabase.rpc('verify_pickup_otp', {
+      p_delivery_id: activeDelivery.id,
+      p_otp_code: code,
+    });
+    setOtpVerifying(false);
+    if (error || data !== 'ok') {
+      const msg: Record<string, string> = {
+        wrong_code: lang === 'ar' ? 'كود خاطئ' : 'Wrong code — ask the store again',
+        expired:    lang === 'ar' ? 'انتهت صلاحية الكود' : 'Code expired — a new one was sent to the store',
+        locked:     lang === 'ar' ? 'تم تأمين الكود بسبب كثرة المحاولات' : 'Too many wrong attempts — contact support',
+        not_found:  lang === 'ar' ? 'لا يوجد كود نشط' : 'No active code — ask the store',
+      };
+      setOtpError(msg[data as string] || (lang === 'ar' ? 'خطأ' : 'Verification failed'));
+      return;
+    }
+    // RPC advanced status to picked_up; realtime will update activeDelivery
+    setShowOtpDialog(false);
+    setOtpInput('');
+    setOtpError('');
+    await sendOrderStatusNotification({ ...activeDelivery, status: 'picked_up' }, 'picked_up', t.cancellation);
+    toast.success(lang === 'ar' ? 'تم تأكيد الاستلام' : 'Pickup confirmed');
   };
 
   const updateDeliveryStatus = async (newStatus: string) => {
@@ -628,7 +661,13 @@ export default function DriverDashboard() {
               {/* Status action */}
               {statusActions[activeDelivery.status] && (
                 <Button
-                  onClick={() => updateDeliveryStatus(statusActions[activeDelivery.status].next)}
+                  onClick={() => {
+                    if (activeDelivery.status === 'arriving_pickup') {
+                      setShowOtpDialog(true);
+                    } else {
+                      updateDeliveryStatus(statusActions[activeDelivery.status].next);
+                    }
+                  }}
                   className="w-full h-14 text-base font-black rounded-2xl"
                 >
                   {statusActions[activeDelivery.status].label}
@@ -668,6 +707,47 @@ export default function DriverDashboard() {
                 </Button>
               </motion.div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* Pickup OTP dialog */}
+      {showOtpDialog && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-sm pb-safe">
+          <div className="w-full max-w-md bg-background rounded-t-3xl p-6 space-y-5">
+            <div className="text-center space-y-1">
+              <p className="text-lg font-black">{lang === 'ar' ? 'كود الاستلام' : 'Pickup Code'}</p>
+              <p className="text-sm text-muted-foreground">
+                {lang === 'ar' ? 'اطلب الكود المكون من 6 أرقام من المتجر' : 'Ask the store for the 6-digit code shown on their screen'}
+              </p>
+            </div>
+            <input
+              type="tel"
+              inputMode="numeric"
+              maxLength={6}
+              value={otpInput}
+              onChange={e => { setOtpInput(e.target.value.replace(/\D/g, '')); setOtpError(''); }}
+              placeholder="000000"
+              className="w-full h-16 text-center text-3xl font-black tracking-[0.5em] border-2 border-border rounded-2xl bg-background focus:outline-none focus:border-primary"
+            />
+            {otpError && <p className="text-sm text-destructive text-center font-medium">{otpError}</p>}
+            <div className="flex gap-3">
+              <Button
+                variant="outline"
+                className="flex-1 h-12 rounded-2xl"
+                onClick={() => { setShowOtpDialog(false); setOtpInput(''); setOtpError(''); }}
+                disabled={otpVerifying}
+              >
+                {lang === 'ar' ? 'إلغاء' : 'Cancel'}
+              </Button>
+              <Button
+                className="flex-1 h-12 rounded-2xl font-bold"
+                onClick={submitPickupOtp}
+                disabled={otpVerifying || otpInput.length !== 6}
+              >
+                {otpVerifying ? '...' : (lang === 'ar' ? 'تأكيد' : 'Confirm')}
+              </Button>
+            </div>
           </div>
         </div>
       )}
