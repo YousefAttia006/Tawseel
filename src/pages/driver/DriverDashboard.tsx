@@ -628,7 +628,7 @@ export default function DriverDashboard() {
                         {lang === 'ar' ? 'ربحك' : 'Your Profit'}
                       </p>
                       <p className="text-2xl font-black text-primary leading-none">
-                        {Math.max(0, (req.cash_amount || 0) - 5)}
+                        {Math.max(0, (req.payout_amount || 0) - 5)}
                       </p>
                       <p className="text-xs text-primary font-semibold">{t.common.egp}</p>
                     </div>
@@ -724,7 +724,7 @@ export default function DriverDashboard() {
                     {lang === 'ar' ? 'ربحك' : 'Your Profit'}
                   </p>
                   <p className="text-xl font-black text-primary leading-none">
-                    {Math.max(0, (activeDelivery.cash_amount || 0) - 5)}
+                    {Math.max(0, (activeDelivery.payout_amount || 0) - 5)}
                   </p>
                   <p className="text-xs text-primary font-semibold">{t.common.egp}</p>
                 </div>

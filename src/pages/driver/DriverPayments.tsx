@@ -5,6 +5,12 @@ import { supabase } from '@/integrations/supabase/client';
 import { BottomNav, driverNavItems } from '@/components/BottomNav';
 import { Wallet, Package, Calendar, ArrowUpCircle } from 'lucide-react';
 
+// Canonical platform fee (EGP) included INSIDE the store total.
+// Rider earning = store total (payout_amount) − platform fee. Never the full store total.
+const PLATFORM_FEE_EGP = 5;
+const riderEarning = (d: { payout_amount?: number | null }) =>
+  Math.max(0, (d.payout_amount || 0) - PLATFORM_FEE_EGP);
+
 export default function DriverPayments() {
   const { t } = useLanguage();
   const { user } = useAuth();
@@ -32,13 +38,13 @@ export default function DriverPayments() {
           const weekDeliveries = data.filter(d => new Date(d.delivered_at) >= oneWeekAgo);
           setWeekStats({
             count: weekDeliveries.length,
-            earned: weekDeliveries.reduce((sum, d) => sum + (d.payout_amount || 0), 0),
+            earned: weekDeliveries.reduce((sum, d) => sum + riderEarning(d), 0),
           });
         }
       });
   }, [user?.id]);
 
-  const totalEarned = deliveries.reduce((sum, d) => sum + (d.payout_amount || 0), 0);
+  const totalEarned = deliveries.reduce((sum, d) => sum + riderEarning(d), 0);
 
   return (
     <div className="min-h-[100dvh] bg-background pb-nav safe-top">
@@ -97,7 +103,7 @@ export default function DriverPayments() {
                   </p>
                 </div>
                 <p className="text-sm font-bold text-accent">
-                  {d.payout_amount || 0} {t.common.egp}
+                  {riderEarning(d)} {t.common.egp}
                 </p>
               </div>
             ))}
