@@ -10,7 +10,7 @@
 The admin dashboard is a **separate standalone project**:
 - **Path:** `/Users/yousef/Claude Code websites/Tawseel-Admin/`
 - **Run:** `cd` into that folder and `npm run dev` (independent Vite app)
-- **Login:** `yousefattia81@gmail.com` / `Tawseel#Admin2024`
+- **Login:** `yousefattia81@gmail.com` / [see Supabase Auth dashboard — credential redacted from source]
 - **All admin dashboard changes must be made in `Tawseel-Admin/src/pages/Dashboard.tsx`** — NOT in `Tawseel-Application-main/src/pages/admin/`
 - The `Tawseel-Application-main` admin pages (`src/pages/admin/`) are a legacy embedded version — ignore them for new work
 
@@ -107,8 +107,8 @@ These API methods are gated behind `$NonescapableTypes` (Swift 6 feature) and do
 - **Supabase project:** `eurjdhzdqlurvbgyeqgg` — credentials in `.env` (gitignored)
 - **Push notifications:** Firebase FCM — plugin: `@capacitor/push-notifications`, tokens stored in `device_tokens` Supabase table
 - **FCM secrets in Supabase:** `FCM_SERVER_KEY`, `FCM_PROJECT_ID`
-- Test store: `teststore@tawseel.app` / `Tawseel#Store2024`
-- Admin: `Tawseel#Admin2024`
+- Test store: `teststore@tawseel.app` / [credential redacted — see Supabase Auth dashboard]
+- Admin: [credential redacted — change via Supabase Auth dashboard]
 
 ---
 
