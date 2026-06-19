@@ -1,0 +1,14 @@
+-- Server-authoritative delivery pricing — applied 2026-06-20
+-- 1. haversine_km() helper: straight-line distance between two coordinate pairs
+-- 2. lookup_delivery_price(km) helper: match distance to delivery_pricing tier
+-- 3. calculate_delivery_pricing_on_insert() trigger: BEFORE INSERT on deliveries
+--    overwrites client-supplied payout_amount with server-calculated value
+-- 4. protect_delivery_pricing_columns() trigger: BEFORE UPDATE on deliveries
+--    blocks direct modification of payout_amount (always) and commission_amount
+--    (by non-admins)
+-- 5. complete_delivery_atomic(delivery_id) SECURITY DEFINER RPC:
+--    transitions en_route → delivered; calculates commission server-side from
+--    driver_profiles.commission_per_delivery (zero during trial period)
+-- Frontend change: DriverDashboard.tsx calls complete_delivery_atomic instead
+--    of direct UPDATE with client-calculated commission_amount
+-- See full SQL in Supabase migrations list (applied remotely).

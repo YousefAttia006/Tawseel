@@ -391,30 +391,38 @@ export default function DriverDashboard() {
       if (!geo.ok) return;
     }
 
-    const updates: any = { status: newStatus };
-    if (newStatus === 'arriving_pickup') updates.arrived_pickup_at = new Date().toISOString();
+    // Delivery completion uses server-authoritative RPC (calculates commission server-side)
     if (newStatus === 'delivered') {
-      updates.delivered_at = new Date().toISOString();
-      updates.arrived_dropoff_at = new Date().toISOString();
-      const isTrial = driverProfile.trial_deliveries_completed < 10;
-      const commission = isTrial ? 0 : driverProfile.commission_per_delivery;
-      updates.commission_amount = commission;
-    }
+      const { data: completeResult, error: completeError } = await supabase.rpc(
+        'complete_delivery_atomic',
+        { p_delivery_id: activeDelivery.id }
+      );
+      if (completeError || (completeResult as { error?: string })?.error) {
+        const msg = (completeResult as { error?: string })?.error || (lang === 'ar' ? 'تعذّر إكمال الطلب' : 'Could not complete delivery.');
+        toast.error(msg);
+        return;
+      }
+      // Reflect completion in local state
+      setActiveDelivery((prev: any) => ({ ...prev, status: 'delivered', delivered_at: new Date().toISOString() }));
+    } else {
+      const updates: any = { status: newStatus };
+      if (newStatus === 'arriving_pickup') updates.arrived_pickup_at = new Date().toISOString();
 
-    // Optimistic update — apply immediately so UI doesn't lag
-    setActiveDelivery((prev: any) => ({ ...prev, ...updates }));
+      // Optimistic update — apply immediately so UI doesn't lag
+      setActiveDelivery((prev: any) => ({ ...prev, ...updates }));
 
-    const { error: updateError, count } = await supabase
-      .from('deliveries')
-      .update(updates, { count: 'exact' })
-      .eq('id', activeDelivery.id)
-      .eq('driver_user_id', user.id);
+      const { error: updateError, count } = await supabase
+        .from('deliveries')
+        .update(updates, { count: 'exact' })
+        .eq('id', activeDelivery.id)
+        .eq('driver_user_id', user.id);
 
-    if (updateError || count === 0) {
-      // Revert optimistic update — delivery was modified or cancelled
-      setActiveDelivery((prev: any) => ({ ...prev, status: activeDelivery.status }));
-      toast.error(lang === 'ar' ? 'تعذّر تحديث حالة الطلب' : 'Could not update delivery status. It may have been cancelled.');
-      return;
+      if (updateError || count === 0) {
+        // Revert optimistic update — delivery was modified or cancelled
+        setActiveDelivery((prev: any) => ({ ...prev, status: activeDelivery.status }));
+        toast.error(lang === 'ar' ? 'تعذّر تحديث حالة الطلب' : 'Could not update delivery status. It may have been cancelled.');
+        return;
+      }
     }
 
     // Play sound and notify store when driver arrives at pickup
