@@ -220,18 +220,19 @@ export default function DriverDashboard() {
     setActiveDelivery(optimistic);
     setDriverStatus('on_delivery');
 
-    const { error } = await supabase.from('deliveries')
-      .update({ driver_user_id: user.id, status: 'driver_accepted', accepted_at: new Date().toISOString() })
-      .eq('id', deliveryId)
-      .eq('status', 'finding_driver');
+    // Atomic acceptance: FOR UPDATE lock + one-active-order guard in DB
+    const { data: acceptResult, error } = await supabase.rpc('accept_delivery_atomic', {
+      p_delivery_id: deliveryId,
+    });
 
-    if (error) {
-      // Revert — order was already taken by another driver
+    if (error || (acceptResult as { error?: string })?.error) {
+      // Revert — order was already taken by another driver or one-active-order violated
       setActiveDelivery(null);
       setStoreProfile(null);
       setDriverStatus('online');
       setPendingRequests(prev => [...prev, req]);
-      toast.error(t.driver?.orderTaken || 'Order already taken. Try another.');
+      const msg = (acceptResult as { error?: string })?.error || t.driver?.orderTaken || 'Order not available. Try another.';
+      toast.error(msg);
       return;
     }
 
@@ -351,7 +352,18 @@ export default function DriverDashboard() {
     // Optimistic update — apply immediately so UI doesn't lag
     setActiveDelivery((prev: any) => ({ ...prev, ...updates }));
 
-    await supabase.from('deliveries').update(updates).eq('id', activeDelivery.id);
+    const { error: updateError, count } = await supabase
+      .from('deliveries')
+      .update(updates, { count: 'exact' })
+      .eq('id', activeDelivery.id)
+      .eq('driver_user_id', user.id);
+
+    if (updateError || count === 0) {
+      // Revert optimistic update — delivery was modified or cancelled
+      setActiveDelivery((prev: any) => ({ ...prev, status: activeDelivery.status }));
+      toast.error(lang === 'ar' ? 'تعذّر تحديث حالة الطلب' : 'Could not update delivery status. It may have been cancelled.');
+      return;
+    }
 
     // Play sound and notify store when driver arrives at pickup
     if (newStatus === 'arriving_pickup') {

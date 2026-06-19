@@ -1,0 +1,9 @@
+-- Remote stub: applied via Supabase MCP at 20260619030000.
+-- 1. enforce_delivery_status_transition() BEFORE UPDATE trigger:
+--    validates state-machine transitions for all callers; admins bypass.
+--    Valid: finding_driver→driver_accepted, driver_accepted→arriving_pickup,
+--    arriving_pickup→picked_up, picked_up→en_route, en_route→delivered,
+--    (any non-terminal)→cancelled.
+-- 2. accept_delivery_atomic(p_delivery_id uuid) SECURITY DEFINER:
+--    FOR UPDATE lock + one-active-order guard + atomic acceptance.
+--    Replaces direct UPDATE in DriverDashboard.
