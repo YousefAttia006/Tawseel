@@ -116,7 +116,7 @@ export default function Auth() {
 
       // ── SIGNUP ──────────────────────────────────────────────────────────
       if (!fullName.trim()) throw new Error("Please enter your full name");
-      if (password.length < 6) throw new Error("Password must be at least 6 characters");
+      if (password.length < 8) throw new Error(isRTL ? "كلمة المرور يجب أن تكون 8 أحرف على الأقل" : "Password must be at least 8 characters");
       if (password !== confirmPassword) throw new Error("Passwords do not match");
 
       const data = await signUp(syntheticEmail, password, fullName.trim(), normalizedPhone, selectedRole);
