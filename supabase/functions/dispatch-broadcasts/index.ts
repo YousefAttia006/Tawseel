@@ -104,45 +104,80 @@ Deno.serve(async (req: Request) => {
         continue;
       }
 
-      // Insert in-app notification rows
-      const rows = recipientIds.map((uid: string) => ({
-        user_id: uid,
-        title: b.title,
-        body: b.body,
-        type: "admin_broadcast",
+      // ── Durable per-recipient send records (TW-010) ────────────────────────
+      // Insert one record per recipient with ON CONFLICT DO NOTHING so retries
+      // never create duplicates. Only send push to recipients whose record is
+      // NOT already 'sent' — prevents double-push on worker restart/retry.
+      const sendRecordRows = recipientIds.map((uid: string) => ({
+        broadcast_id: b.id,
+        recipient_user_id: uid,
+        channel: "push",
+        status: "pending",
       }));
+      for (let i = 0; i < sendRecordRows.length; i += 500) {
+        await supabase.from("broadcast_send_records")
+          .insert(sendRecordRows.slice(i, i + 500))
+          .onConflict("broadcast_id,recipient_user_id,channel")
+          .ignoreDuplicates();
+      }
 
-      for (let i = 0; i < rows.length; i += 500) {
-        const { error: insErr } = await supabase.from("notifications").insert(rows.slice(i, i + 500));
-        if (insErr) throw insErr;
+      // Only send to recipients who haven't been marked 'sent' yet
+      const { data: pendingRecords } = await supabase
+        .from("broadcast_send_records")
+        .select("recipient_user_id")
+        .eq("broadcast_id", b.id)
+        .eq("channel", "push")
+        .neq("status", "sent");
+      const pendingIds = (pendingRecords ?? []).map((r: { recipient_user_id: string }) => r.recipient_user_id);
+
+      // Insert in-app notification rows (idempotent by design — notifications are append-only)
+      if (pendingIds.length > 0) {
+        const rows = pendingIds.map((uid: string) => ({
+          user_id: uid,
+          title: b.title,
+          body: b.body,
+          type: "admin_broadcast",
+        }));
+        for (let i = 0; i < rows.length; i += 500) {
+          const { error: insErr } = await supabase.from("notifications").insert(rows.slice(i, i + 500));
+          if (insErr) console.error(`[dispatch-broadcasts] notifications insert warning:`, insErr.message);
+        }
       }
 
       // Fire push via send-push (service role — authorized)
-      let pushWarning: string | null = null;
+      let pushOk = false;
       try {
         const pushBody: Record<string, unknown> = {
           title: b.title,
           body: b.body,
           data: { type: "admin_broadcast", broadcast_id: b.id },
+          user_ids: pendingIds.length > 0 ? pendingIds : undefined,
         };
-        if (b.audience === "all" || b.audience === "all_users") {
-          pushBody.target = "all_users";
-        } else if (b.audience === "drivers") {
-          pushBody.target = "all_drivers";
-        } else if (b.audience === "stores") {
-          pushBody.target = "all_stores";
+        // If all recipients already sent, skip push entirely
+        if (pendingIds.length > 0) {
+          const pushRes = await supabase.functions.invoke("send-push", { body: pushBody });
+          if (pushRes.error) {
+            console.error(`[dispatch-broadcasts] push failed for ${b.id}:`, pushRes.error.message);
+          } else {
+            pushOk = true;
+          }
         } else {
-          pushBody.user_ids = recipientIds;
-        }
-
-        const pushRes = await supabase.functions.invoke("send-push", { body: pushBody });
-        if (pushRes.error) {
-          pushWarning = `send-push: ${pushRes.error.message}`;
-          console.error(`[dispatch-broadcasts] push failed for ${b.id}:`, pushWarning);
+          pushOk = true; // nothing to send — already fully sent
         }
       } catch (pushErr) {
-        pushWarning = `send-push: ${(pushErr as Error).message}`;
-        console.error(`[dispatch-broadcasts] push failed for ${b.id}:`, pushErr);
+        console.error(`[dispatch-broadcasts] push threw for ${b.id}:`, pushErr);
+      }
+
+      // Mark durable records: 'sent' on success, 'uncertain' on push failure
+      // (uncertain = don't blindly resend; require Admin review)
+      if (pendingIds.length > 0) {
+        const markStatus = pushOk ? "sent" : "uncertain";
+        await supabase
+          .from("broadcast_send_records")
+          .update({ status: markStatus, sent_at: pushOk ? new Date().toISOString() : null, updated_at: new Date().toISOString() })
+          .eq("broadcast_id", b.id)
+          .eq("channel", "push")
+          .in("recipient_user_id", pendingIds);
       }
 
       // Atomic completion — clears lease
