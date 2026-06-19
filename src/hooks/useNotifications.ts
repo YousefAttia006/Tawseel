@@ -1,144 +1,107 @@
 import { supabase } from '@/integrations/supabase/client';
 
-async function callSendPush(
-  userId: string,
-  title: string,
-  body: string,
-  type: string,
-  orderId?: string
+/**
+ * Send a delivery event notification via the authorized send-delivery-notification
+ * Edge Function. Templates and recipient are server-owned — the client only
+ * supplies the delivery_id, event name, and which side (store/driver) to notify.
+ */
+async function sendDeliveryNotification(
+  deliveryId: string,
+  event: string,
+  recipient: 'store' | 'driver',
 ) {
   try {
-    await supabase.functions.invoke('send-push', {
-      body: {
-        user_id: userId,
-        title,
-        body,
-        data: { type, order_id: orderId || null },
-      },
+    await supabase.functions.invoke('send-delivery-notification', {
+      body: { delivery_id: deliveryId, event, recipient },
     });
   } catch {
-    // fail silently if no push token or function unavailable
+    // Fail silently — in-app notification already written separately if needed
   }
 }
 
+/** @deprecated Use sendStoreEventNotification / sendDriverEventNotification */
 export async function sendNotification(
   userId: string,
-  title: string,
-  body: string,
+  _title: string,
+  _body: string,
   type: string = 'info',
   deliveryId?: string,
-  data?: Record<string, unknown>
+  _data?: Record<string, unknown>
 ) {
+  // Write in-app notification row directly (no arbitrary push)
   await supabase.from('notifications').insert({
     user_id: userId,
-    title,
-    body,
+    title: _title,
+    body: _body,
     type,
     delivery_id: deliveryId || null,
   });
-  void data;
-
-  await callSendPush(userId, title, body, type, deliveryId);
 }
 
-// ── Store events (sent to store user) ──
-const STORE_EVENTS: Record<string, { title: string; body: string }> = {
-  driver_found:          { title: 'Driver found',      body: 'A driver accepted your request.' },
-  driver_on_the_way:     { title: 'Driver on the way', body: 'Driver is heading to your store.' },
-  driver_near_restaurant:{ title: 'Driver nearby',     body: 'Driver is close to your store.' },
-  driver_arrived:        { title: 'Driver arrived',    body: 'Driver has arrived at your store.' },
-  order_picked_up:       { title: 'Order picked up',   body: 'Order is now on the way to customer.' },
-  driver_near_customer:  { title: 'Near customer',     body: 'Driver is close to customer location.' },
-  order_delivered:       { title: 'Order delivered',    body: 'The order has been delivered.' },
-};
-
-// ── Driver events (sent to driver user) ──
-const DRIVER_EVENTS: Record<string, { title: string; body: string }> = {
-  new_request:       { title: 'New request',       body: 'You have a new delivery request.' },
-  assigned:          { title: 'Request assigned',  body: 'You have been assigned to an order.' },
-  near_restaurant:   { title: 'Near pickup',       body: 'You are close to the restaurant.' },
-  arrived_pickup:    { title: 'Arrived',           body: 'You have arrived at pickup location.' },
-  picked_up:         { title: 'Picked up',         body: 'Order picked up successfully.' },
-  near_customer:     { title: 'Near customer',     body: 'You are close to the customer.' },
-  delivered:         { title: 'Delivered',         body: 'Order delivered successfully.' },
-};
-
-/** Send a store-side notification + push for a delivery event */
+/** Send a store-side notification for a delivery event */
 export async function sendStoreEventNotification(
   event: string,
-  storeUserId: string,
+  _storeUserId: string,
   orderId: string
 ) {
-  const ev = STORE_EVENTS[event];
-  if (!ev) return;
-  await sendNotification(storeUserId, ev.title, ev.body, event, orderId);
+  await sendDeliveryNotification(orderId, event, 'store');
 }
 
-/** Send a driver-side notification + push for a delivery event */
+/** Send a driver-side notification for a delivery event */
 export async function sendDriverEventNotification(
   event: string,
-  driverUserId: string,
+  _driverUserId: string,
   orderId: string
 ) {
-  const ev = DRIVER_EVENTS[event];
-  if (!ev) return;
-  await sendNotification(driverUserId, ev.title, ev.body, event, orderId);
+  await sendDeliveryNotification(orderId, event, 'driver');
 }
 
-/** Insert notification for legacy event keys (kept for backward compat) */
+/** Send a delivery status notification (called from DriverDashboard) */
+export async function sendOrderStatusNotification(
+  delivery: { id: string; store_user_id?: string; driver_user_id?: string },
+  newStatus: string,
+  _translations: unknown
+) {
+  const statusToStoreEvent: Record<string, string> = {
+    driver_accepted:  'driver_found',
+    arriving_pickup:  'driver_arriving',
+    picked_up:        'order_picked_up',
+    delivered:        'order_delivered',
+    cancelled:        'order_cancelled',
+  };
+  const statusToDriverEvent: Record<string, string> = {
+    delivered:  'earnings_updated',
+    cancelled:  'order_cancelled',
+  };
+
+  const storeEvent = statusToStoreEvent[newStatus];
+  if (storeEvent && delivery.store_user_id) {
+    await sendDeliveryNotification(delivery.id, storeEvent, 'store');
+  }
+
+  const driverEvent = statusToDriverEvent[newStatus];
+  if (driverEvent && delivery.driver_user_id) {
+    await sendDeliveryNotification(delivery.id, driverEvent, 'driver');
+  }
+}
+
+/** Send a delivery event notification (legacy wrapper) */
 export async function sendOrderEventNotification(
   event: 'new_order' | 'driver_accepted' | 'arriving_pickup' | 'near_customer' | 'cancelled' | 'delivered',
-  targetUserId: string,
+  _targetUserId: string,
   deliveryId: string,
-  translations: any,
-  extraData?: Record<string, unknown>
+  _translations: unknown,
+  _extraData?: Record<string, unknown>
 ) {
-  const map: Record<string, { titleKey: string; bodyKey: string; fallbackTitle: string; fallbackBody: string }> = {
-    new_order:        { titleKey: 'newOrder',        bodyKey: 'newOrderBody',        fallbackTitle: 'New Order',          fallbackBody: 'A new delivery order has been created.' },
-    driver_accepted:  { titleKey: 'driverAccepted',  bodyKey: 'driverAcceptedBody',  fallbackTitle: 'Driver Accepted',    fallbackBody: 'A driver has accepted your delivery.' },
-    arriving_pickup:  { titleKey: 'arrivedPickup',   bodyKey: 'arrivedPickupBody',   fallbackTitle: 'Arrived at Pickup',  fallbackBody: 'The driver has arrived at the pickup location.' },
-    near_customer:    { titleKey: 'nearCustomer',    bodyKey: 'nearCustomerBody',    fallbackTitle: 'Driver Nearby',      fallbackBody: 'The driver is near the customer.' },
-    cancelled:        { titleKey: 'orderCancelled',  bodyKey: 'orderCancelledBody',  fallbackTitle: 'Order Cancelled',    fallbackBody: 'The delivery order has been cancelled.' },
-    delivered:        { titleKey: 'orderDelivered',  bodyKey: 'orderDeliveredBody',  fallbackTitle: 'Order Delivered',    fallbackBody: 'The order has been delivered successfully.' },
+  const eventMap: Record<string, { event: string; recipient: 'store' | 'driver' }> = {
+    new_order:        { event: 'new_request',     recipient: 'driver' },
+    driver_accepted:  { event: 'driver_found',    recipient: 'store' },
+    arriving_pickup:  { event: 'driver_arriving', recipient: 'store' },
+    near_customer:    { event: 'driver_arriving', recipient: 'store' },
+    cancelled:        { event: 'order_cancelled', recipient: 'store' },
+    delivered:        { event: 'order_delivered', recipient: 'store' },
   };
-
-  const m = map[event];
-  if (!m) return;
-
-  const title = translations?.notifications?.[m.titleKey] || m.fallbackTitle;
-  const body = translations?.notifications?.[m.bodyKey] || m.fallbackBody;
-
-  await sendNotification(targetUserId, title, body, event, deliveryId, extraData);
-}
-
-/** Legacy wrapper used by DriverDashboard */
-export async function sendOrderStatusNotification(
-  delivery: any,
-  newStatus: string,
-  translations: any
-) {
-  const statusToEvent: Record<string, string> = {
-    driver_accepted: 'driver_accepted',
-    arriving_pickup: 'arriving_pickup',
-    picked_up: 'arriving_pickup',
-    en_route: 'near_customer',
-    delivered: 'delivered',
-    cancelled: 'cancelled',
-  };
-  const event = statusToEvent[newStatus];
-  if (!event) return;
-
-  if (delivery.store_user_id) {
-    await sendOrderEventNotification(event as any, delivery.store_user_id, delivery.id, translations);
-  }
-
-  if (newStatus === 'delivered' && delivery.driver_user_id) {
-    await sendNotification(
-      delivery.driver_user_id,
-      translations?.notifications?.orderDelivered || 'Earnings Updated',
-      translations?.notifications?.orderDeliveredBody || 'Your earnings have been updated.',
-      'delivered',
-      delivery.id,
-    );
-  }
+  const mapped = eventMap[event];
+  if (!mapped) return;
+  await sendDeliveryNotification(deliveryId, mapped.event, mapped.recipient);
 }
