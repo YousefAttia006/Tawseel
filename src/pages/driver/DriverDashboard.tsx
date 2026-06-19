@@ -291,19 +291,44 @@ export default function DriverDashboard() {
   async function checkGeofenceArrival(
     targetLat: number, targetLng: number, label: 'store' | 'dropoff'
   ): Promise<{ ok: boolean; lat?: number; lng?: number; accuracy?: number }> {
+    const placeAr = label === 'store' ? 'المتجر' : 'موقع التوصيل';
+    const placeEn = label === 'store' ? 'the Store' : 'the drop-off point';
+
     return new Promise((resolve) => {
-      if (!navigator.geolocation) { resolve({ ok: true }); return; }
+      if (!navigator.geolocation) {
+        // GPS API not available — fail closed, do not allow bypass
+        toast.error(
+          lang === 'ar'
+            ? `لا يمكن الوصول إلى GPS. يجب تفعيل الموقع للمتابعة.`
+            : `GPS is not available. Location must be enabled to continue.`
+        );
+        resolve({ ok: false });
+        return;
+      }
+
       navigator.geolocation.getCurrentPosition(
         (pos) => {
+          const acc = pos.coords.accuracy ?? 999;
+
+          // Reject extremely poor accuracy (>300m reported error) — likely indoor
+          // or spoofed location; cannot reliably verify proximity.
+          if (acc > 300) {
+            toast.error(
+              lang === 'ar'
+                ? `دقة GPS منخفضة جداً (${Math.round(acc)} م). تحرّك إلى مكان مكشوف وحاول مرة أخرى.`
+                : `GPS accuracy too low (${Math.round(acc)} m). Move to an open area and try again.`
+            );
+            resolve({ ok: false });
+            return;
+          }
+
           const dist = haversineM(pos.coords.latitude, pos.coords.longitude, targetLat, targetLng);
-          const acc  = pos.coords.accuracy ?? 0;
-          // Allow 100m normally, 200m when GPS accuracy is poor (>50m reported error)
+          // Allow 100m normally, 200m when GPS accuracy is poor (50–300m reported error)
           const radius = acc > 50 ? 200 : 100;
+
           if (dist <= radius) {
             resolve({ ok: true, lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: acc });
           } else {
-            const placeAr = label === 'store' ? 'المتجر' : 'موقع التوصيل';
-            const placeEn = label === 'store' ? 'the Store'  : 'the drop-off point';
             toast.error(
               lang === 'ar'
                 ? `يجب أن تكون بالقرب من ${placeAr} (على بعد ${Math.round(dist)} م)`
@@ -312,12 +337,22 @@ export default function DriverDashboard() {
             resolve({ ok: false });
           }
         },
-        () => {
-          // GPS unavailable — allow with a warning
-          toast(lang === 'ar' ? 'تعذّر تحديد موقعك، جارٍ المتابعة…' : 'Could not get your location, proceeding anyway…');
-          resolve({ ok: true });
+        (err) => {
+          // GPS error — fail closed. Never auto-pass a geofence on GPS failure.
+          let msgAr = `تعذّر تحديد موقعك. يجب تفعيل الموقع للمتابعة.`;
+          let msgEn = `Could not determine your location. Enable location access to continue.`;
+          if (err.code === 1) {
+            msgAr = `تم رفض إذن الموقع. افتح الإعدادات وأعطِ التطبيق صلاحية الوصول إلى موقعك.`;
+            msgEn = `Location permission denied. Open Settings and allow location access for this app.`;
+          } else if (err.code === 3) {
+            msgAr = `انتهت مهلة تحديد الموقع. تأكد من تفعيل GPS وحاول مرة أخرى.`;
+            msgEn = `Location timed out. Ensure GPS is enabled and try again.`;
+          }
+          toast.error(lang === 'ar' ? msgAr : msgEn);
+          resolve({ ok: false });
         },
-        { enableHighAccuracy: true, timeout: 8000, maximumAge: 15000 }
+        // maximumAge: 5s — reject stale cached location for critical arrival checks
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 }
       );
     });
   }
