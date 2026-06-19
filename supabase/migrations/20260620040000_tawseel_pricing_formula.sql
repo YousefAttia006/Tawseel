@@ -1,81 +1,65 @@
 -- =============================================================================
--- Migration: Zone-based delivery pricing
+-- Migration: Zone-based delivery pricing — geometry helpers + preview quote RPC
 -- Version  : 20260620040000
 -- Status   : MANUAL APPLY REQUIRED — do not auto-apply to production
+-- Approved : 2026-06-20
 -- =============================================================================
 --
--- ARCHITECTURE OVERVIEW
--- ─────────────────────
--- Tawseel uses Admin-controlled geographic delivery zones.
--- Each zone has:
---   • One or more polygon boundaries (drawn on map or imported from OSM)
---   • Per-zone km-distance pricing ranges (set by Admin)
+-- APPROVED ZONE ELIGIBILITY RULE (confirmed by product owner 2026-06-20):
+--   • The PICKUP/STORE location MUST be inside an active delivery zone.
+--   • The DROP-OFF/CUSTOMER location does NOT need to be inside that zone.
+--   • The drop-off is valid as long as the trusted backend-calculated
+--     distance from pickup to drop-off falls within a configured km range
+--     for that pickup zone.
+--   • Pickup outside all active zones → reject (pickup_outside_supported_zone).
+--   • Pickup inside zone but distance outside all km ranges → reject
+--     (distance_out_of_range or pricing_not_configured).
 --
--- Zone matching rule (documented):
---   ONLY the pickup point is tested for zone membership.
---   The destination may be outside the zone boundary.
---   When multiple zones match the pickup point, the zone with the highest
---   `priority` value is selected; ties are broken by `created_at DESC`
---   (most recently created wins). Admin should avoid overlapping zones or
---   assign explicit priorities to resolve ambiguity.
+-- DISTANCE SOURCE (declared temporary fallback):
+--   Server-side haversine (straight-line, not road distance).
+--   Road-routing integration (OSRM / Google Routes API server-side) should
+--   replace this when available. Client-side Google Maps route path is used
+--   for display ONLY and must NEVER override the server financial distance.
 --
--- Distance source (documented):
---   Server-side haversine distance is used for pricing.
---   This is a declared temporary fallback — haversine measures straight-line
---   distance, not road distance. A server-side road-routing integration
---   (e.g. OSRM, Google Maps Routes API server-side) should replace this
---   when available. The result is used ONLY for range selection and pricing;
---   the client Google Maps route is used for display only and must never
---   override the server-calculated financial distance.
+-- RANGE BOUNDARY RULE (documented):
+--   from_km ≤ distance_km < to_km
+--   The final (highest to_km) range in a zone is inclusive on its upper bound.
+--   Overlapping active ranges must not exist in the same zone.
 --
--- Range boundary rule (documented):
---   min_km ≤ distance_km < max_km
---   The final (highest) range in a zone is inclusive on its upper bound as well.
---   Overlapping active ranges in the same zone are rejected at insert time
---   (see range validation RPC). The Admin must configure non-overlapping,
---   non-negative ranges with positive prices.
+-- PRICE FIELD MEANING (documented):
+--   km_range.price = total store delivery amount (what the store pays, EGP)
+--   platform_fee_amount = 5 EGP — constant, taken FROM the store price.
+--   rider_earning_amount = store_price - platform_fee_amount.
+--   The platform fee must NOT be added twice anywhere in the stack.
 --
--- Price field meaning (documented):
---   `price` in km_ranges JSONB = total store delivery amount (what the store pays)
---   platform_fee_amount = 5 EGP (constant, taken from the store price)
---   rider_earning_amount = store_price - platform_fee_amount
---   Do NOT add the platform fee twice. It is already included in the store price.
---   The Admin enters the full store-facing total; the 5 EGP split is computed
---   by the backend at quote time.
+-- OVERLAP HANDLING (documented):
+--   When multiple active zones match the pickup point:
+--     • highest `priority` value wins.
+--     • When two or more zones share the top priority → ambiguous_zone error.
+--     • Admin should assign distinct priorities when zones overlap.
 --
--- Unresolved decisions requiring Admin input (documented):
---   1. Whether destination must also be inside the zone (currently: pickup only)
---   2. Whether to allow or block cross-zone deliveries explicitly
---   3. Overlap policy if Admin creates overlapping zones of equal priority
+-- UNRESOLVED DECISIONS (manual Admin input required):
+--   None after 2026-06-20 approval. Destination zone restriction removed.
 -- =============================================================================
 
--- ─── 1. Extend delivery_zones with missing operational columns ───────────────
+-- ─── 1. Extend delivery_zones ─────────────────────────────────────────────────
 
 ALTER TABLE delivery_zones
-  ADD COLUMN IF NOT EXISTS is_active     BOOLEAN   NOT NULL DEFAULT true,
-  ADD COLUMN IF NOT EXISTS priority      INTEGER   NOT NULL DEFAULT 0,
-  ADD COLUMN IF NOT EXISTS currency      TEXT      NOT NULL DEFAULT 'EGP',
-  ADD COLUMN IF NOT EXISTS google_place_id TEXT    NULL,
-  ADD COLUMN IF NOT EXISTS created_by    UUID      NULL REFERENCES auth.users(id) ON DELETE SET NULL;
+  ADD COLUMN IF NOT EXISTS is_active      BOOLEAN   NOT NULL DEFAULT true,
+  ADD COLUMN IF NOT EXISTS priority       INTEGER   NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS currency       TEXT      NOT NULL DEFAULT 'EGP',
+  ADD COLUMN IF NOT EXISTS google_place_id TEXT     NULL,
+  ADD COLUMN IF NOT EXISTS created_by     UUID      NULL REFERENCES auth.users(id) ON DELETE SET NULL;
 
-COMMENT ON COLUMN delivery_zones.is_active      IS 'Only active zones are used for pricing and zone lookup.';
-COMMENT ON COLUMN delivery_zones.priority       IS 'Higher value = selected first when multiple zones match a pickup point.';
-COMMENT ON COLUMN delivery_zones.currency       IS 'ISO 4217 currency code for all prices in this zone (default EGP).';
+COMMENT ON COLUMN delivery_zones.is_active       IS 'Only active zones are matched for pricing.';
+COMMENT ON COLUMN delivery_zones.priority        IS 'Higher value = selected first when multiple zones match a pickup point.';
+COMMENT ON COLUMN delivery_zones.currency        IS 'ISO 4217 currency code for all prices in this zone (default EGP).';
 COMMENT ON COLUMN delivery_zones.google_place_id IS 'Optional: Google place_id used during zone import (informational only).';
-COMMENT ON COLUMN delivery_zones.created_by     IS 'Admin user who created the zone.';
-COMMENT ON COLUMN delivery_zones.polygons       IS 'Array of polygon rings. Each ring is [[lat, lng], ...] (stored lat-first, matching Google Maps LatLng convention).';
-COMMENT ON COLUMN delivery_zones.km_ranges      IS 'Array of {from, to, price} objects. price = total store delivery amount in EGP. from <= distance_km < to (last range inclusive on upper bound).';
+COMMENT ON COLUMN delivery_zones.created_by      IS 'Admin user who created the zone.';
+COMMENT ON COLUMN delivery_zones.polygons        IS 'Array of polygon rings [[lat,lng],...]. Pickup point must be inside at least one ring. Drop-off need not be inside.';
+COMMENT ON COLUMN delivery_zones.km_ranges       IS 'Array of {from, to, price} objects. price = total store delivery amount. Boundary: from <= d < to; last range inclusive on upper bound.';
 
--- ─── 2. Point-in-polygon — single ring (ray casting) ────────────────────────
---
--- Input:  p_lat, p_lng = the test point
---         p_ring       = a JSONB array of [lat, lng] pairs, e.g. [[30.1,31.2],...]
--- Output: TRUE if the point is inside the polygon ring
---
--- Algorithm: standard ray casting. A horizontal ray is cast from the test point
--- in the +longitude direction. The point is inside if the ray crosses the
--- polygon boundary an odd number of times.
--- Coordinate convention: x = longitude, y = latitude (index 0 = lat, index 1 = lng).
+-- ─── 2. point_in_polygon_jsonb — ray casting on one ring ─────────────────────
 
 CREATE OR REPLACE FUNCTION point_in_polygon_jsonb(
   p_lat  NUMERIC,
@@ -97,36 +81,27 @@ DECLARE
 BEGIN
   n := jsonb_array_length(p_ring);
   IF n < 3 THEN RETURN false; END IF;
-
   j_idx := n - 1;
   FOR i IN 0..(n - 1) LOOP
     lat_i := (p_ring -> i ->> 0)::NUMERIC;
     lng_i := (p_ring -> i ->> 1)::NUMERIC;
     lat_j := (p_ring -> j_idx ->> 0)::NUMERIC;
     lng_j := (p_ring -> j_idx ->> 1)::NUMERIC;
-
-    -- Ray crosses edge when latitudes straddle p_lat and p_lng is left of intersection
     IF ((lat_i > p_lat) <> (lat_j > p_lat))
        AND (p_lng < (lng_j - lng_i) * (p_lat - lat_i) / (lat_j - lat_i) + lng_i)
     THEN
       inside := NOT inside;
     END IF;
-
     j_idx := i;
   END LOOP;
-
   RETURN inside;
 END;
 $$;
 
-REVOKE EXECUTE ON FUNCTION point_in_polygon_jsonb(NUMERIC, NUMERIC, JSONB) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION point_in_polygon_jsonb(NUMERIC, NUMERIC, JSONB)
+  FROM PUBLIC, anon, authenticated;
 
--- ─── 3. Point-in-zone — all polygon rings ───────────────────────────────────
---
--- Input:  p_lat, p_lng  = the test point
---         p_polygons    = delivery_zones.polygons (number[][][]) — outer array is
---                         list of polygon rings; point is inside the zone if it
---                         is inside ANY ring.
+-- ─── 3. point_in_zone_jsonb — any ring in the zone ───────────────────────────
 
 CREATE OR REPLACE FUNCTION point_in_zone_jsonb(
   p_lat      NUMERIC,
@@ -139,11 +114,9 @@ IMMUTABLE STRICT
 SET search_path = public
 AS $$
 DECLARE
-  ring_count INTEGER;
-  i          INTEGER;
+  i INTEGER;
 BEGIN
-  ring_count := jsonb_array_length(p_polygons);
-  FOR i IN 0..(ring_count - 1) LOOP
+  FOR i IN 0..(jsonb_array_length(p_polygons) - 1) LOOP
     IF point_in_polygon_jsonb(p_lat, p_lng, p_polygons -> i) THEN
       RETURN true;
     END IF;
@@ -152,14 +125,10 @@ BEGIN
 END;
 $$;
 
-REVOKE EXECUTE ON FUNCTION point_in_zone_jsonb(NUMERIC, NUMERIC, JSONB) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION point_in_zone_jsonb(NUMERIC, NUMERIC, JSONB)
+  FROM PUBLIC, anon, authenticated;
 
--- ─── 4. Zone price lookup from km_ranges JSONB ──────────────────────────────
---
--- Finds the matching price in a zone's km_ranges for a given distance.
--- Boundary rule: range.from <= distance_km < range.to
--- The final range (highest `to`) is also matched when distance_km == range.to
--- Returns NULL when no range matches (pricing gap or distance out of all ranges).
+-- ─── 4. lookup_zone_price_from_jsonb — range matching ────────────────────────
 
 CREATE OR REPLACE FUNCTION lookup_zone_price_from_jsonb(
   p_km_ranges   JSONB,
@@ -171,17 +140,14 @@ IMMUTABLE STRICT
 SET search_path = public
 AS $$
 DECLARE
-  n         INTEGER;
-  i         INTEGER;
-  r         JSONB;
-  r_from    NUMERIC;
-  r_to      NUMERIC;
-  best_to   NUMERIC := -1;
-  best_price NUMERIC;
+  n          INTEGER;
+  i          INTEGER;
+  r          JSONB;
+  r_from     NUMERIC;
+  r_to       NUMERIC;
+  best_to    NUMERIC := -1;
 BEGIN
   n := jsonb_array_length(p_km_ranges);
-
-  -- Find the largest `to` value so we can apply the inclusive upper-bound rule
   FOR i IN 0..(n - 1) LOOP
     r_to := (p_km_ranges -> i ->> 'to')::NUMERIC;
     IF r_to > best_to THEN best_to := r_to; END IF;
@@ -191,42 +157,88 @@ BEGIN
     r      := p_km_ranges -> i;
     r_from := (r ->> 'from')::NUMERIC;
     r_to   := (r ->> 'to')::NUMERIC;
-
-    -- Standard: from <= distance < to
-    -- Last range: from <= distance <= to (inclusive upper bound)
-    IF p_distance_km >= r_from AND (
-         p_distance_km < r_to
-         OR (r_to = best_to AND p_distance_km = r_to)
-       )
+    IF p_distance_km >= r_from
+       AND (p_distance_km < r_to OR (r_to = best_to AND p_distance_km = r_to))
     THEN
       RETURN (r ->> 'price')::NUMERIC;
     END IF;
   END LOOP;
-
   RETURN NULL;
 END;
 $$;
 
-REVOKE EXECUTE ON FUNCTION lookup_zone_price_from_jsonb(JSONB, NUMERIC) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION lookup_zone_price_from_jsonb(JSONB, NUMERIC)
+  FROM PUBLIC, anon, authenticated;
 
--- ─── 5. Zone-based delivery quote RPC ───────────────────────────────────────
---
--- Trusted server-side quote callable by authenticated store users.
--- Returns zone info, distance (haversine), and itemised price breakdown.
--- The client must display this quote and pass the quote values to delivery
--- creation — the client cannot substitute its own values.
---
--- Returns JSON:
---   ok: true  →  {ok, zone_id, zone_name, distance_km, store_total_amount,
---                  platform_fee_amount, rider_earning_amount, currency,
---                  range_from_km, range_to_km, distance_note}
---   ok: false →  {ok, error, error_code, distance_km?}
---
--- Error codes:
---   'not_authenticated'       — no session
---   'unsupported_area'        — pickup not inside any active zone
---   'pricing_not_configured'  — zone found but no km range covers this distance
---   'invalid_coords'          — coordinates out of plausible range
+-- ─── 5. Internal zone resolver — returns zone or error code ──────────────────
+-- Used by both get_delivery_quote (preview) and create_delivery_quote (storing).
+-- Returns (zone_id, zone_name, km_ranges, currency, error_code).
+-- error_code is NULL when a unique zone was found.
+
+CREATE OR REPLACE FUNCTION _resolve_pickup_zone(
+  p_lat NUMERIC,
+  p_lng NUMERIC,
+  OUT zone_id      UUID,
+  OUT zone_name    TEXT,
+  OUT km_ranges    JSONB,
+  OUT currency     TEXT,
+  OUT error_code   TEXT
+)
+RETURNS RECORD
+LANGUAGE plpgsql
+STABLE STRICT
+SET search_path = public
+AS $$
+DECLARE
+  v_top_priority INTEGER;
+  v_top_count    INTEGER;
+BEGIN
+  -- Check if any active zone contains the pickup point
+  IF NOT EXISTS (
+    SELECT 1 FROM delivery_zones
+    WHERE is_active = true
+      AND point_in_zone_jsonb(p_lat, p_lng, polygons)
+  ) THEN
+    error_code := 'pickup_outside_supported_zone';
+    RETURN;
+  END IF;
+
+  -- Find highest priority among matching zones
+  SELECT MAX(dz.priority) INTO v_top_priority
+  FROM delivery_zones dz
+  WHERE dz.is_active = true
+    AND point_in_zone_jsonb(p_lat, p_lng, dz.polygons);
+
+  -- Count zones at that top priority
+  SELECT COUNT(*) INTO v_top_count
+  FROM delivery_zones dz
+  WHERE dz.is_active = true
+    AND dz.priority = v_top_priority
+    AND point_in_zone_jsonb(p_lat, p_lng, dz.polygons);
+
+  IF v_top_count > 1 THEN
+    error_code := 'ambiguous_zone';
+    RETURN;
+  END IF;
+
+  -- Unique highest-priority zone
+  SELECT dz.id, dz.name, dz.km_ranges, dz.currency
+  INTO   zone_id, zone_name, km_ranges, currency
+  FROM   delivery_zones dz
+  WHERE  dz.is_active = true
+    AND  dz.priority = v_top_priority
+    AND  point_in_zone_jsonb(p_lat, p_lng, dz.polygons);
+
+  error_code := NULL;
+END;
+$$;
+
+REVOKE EXECUTE ON FUNCTION _resolve_pickup_zone(NUMERIC, NUMERIC)
+  FROM PUBLIC, anon, authenticated;
+
+-- ─── 6. get_delivery_quote — preview (does NOT store) ────────────────────────
+-- Use this to show the user price before confirming.
+-- Call create_delivery_quote (migration 90000) at submit time.
 
 CREATE OR REPLACE FUNCTION get_delivery_quote(
   p_pickup_lat NUMERIC,
@@ -240,75 +252,50 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_caller_id       UUID := auth.uid();
-  v_zone            RECORD;
-  v_km              NUMERIC;
-  v_price           NUMERIC;
-  v_platform_fee    NUMERIC := 5;  -- EGP, constant — do NOT add twice
-  v_rider_earning   NUMERIC;
-  v_range_from      NUMERIC;
-  v_range_to        NUMERIC;
-  n                 INTEGER;
-  i                 INTEGER;
-  r                 JSONB;
-  r_from            NUMERIC;
-  r_to              NUMERIC;
-  best_to           NUMERIC := -1;
+  v_zone          RECORD;
+  v_km            NUMERIC;
+  v_price         NUMERIC;
+  v_platform_fee  NUMERIC := 5;
+  v_range_from    NUMERIC;
+  v_range_to      NUMERIC;
+  n INTEGER; i INTEGER; r JSONB; r_from NUMERIC; r_to NUMERIC; best_to NUMERIC := -1;
 BEGIN
-  IF v_caller_id IS NULL THEN
-    RETURN json_build_object('ok', false, 'error', 'Not authenticated', 'error_code', 'not_authenticated');
+  IF auth.uid() IS NULL THEN
+    RETURN json_build_object('ok', false, 'error_code', 'not_authenticated');
   END IF;
 
-  -- Basic coordinate sanity check
-  IF p_pickup_lat NOT BETWEEN -90 AND 90
-     OR p_pickup_lng NOT BETWEEN -180 AND 180
-     OR p_dest_lat NOT BETWEEN -90 AND 90
-     OR p_dest_lng NOT BETWEEN -180 AND 180
-  THEN
-    RETURN json_build_object('ok', false, 'error', 'Invalid coordinates', 'error_code', 'invalid_coords');
+  IF p_pickup_lat NOT BETWEEN -90  AND 90
+  OR p_pickup_lng NOT BETWEEN -180 AND 180
+  OR p_dest_lat   NOT BETWEEN -90  AND 90
+  OR p_dest_lng   NOT BETWEEN -180 AND 180 THEN
+    RETURN json_build_object('ok', false, 'error_code', 'invalid_coordinates');
   END IF;
 
-  -- Find active zone containing the pickup point.
-  -- Higher priority wins; ties broken by created_at DESC (most recent).
-  -- Zone-matching rule: PICKUP POINT ONLY (destination may be outside the zone).
-  SELECT dz.id, dz.name, dz.km_ranges, dz.currency
-  INTO   v_zone
-  FROM   delivery_zones dz
-  WHERE  dz.is_active = true
-    AND  point_in_zone_jsonb(p_pickup_lat, p_pickup_lng, dz.polygons)
-  ORDER  BY dz.priority DESC, dz.created_at DESC
-  LIMIT  1;
-
-  IF NOT FOUND THEN
-    RETURN json_build_object(
-      'ok',         false,
-      'error',      'Pickup location is outside all supported delivery areas',
-      'error_ar',   'موقع الاستلام خارج جميع مناطق التوصيل المدعومة',
-      'error_code', 'unsupported_area'
-    );
+  v_zone := _resolve_pickup_zone(p_pickup_lat, p_pickup_lng);
+  IF v_zone.error_code IS NOT NULL THEN
+    RETURN json_build_object('ok', false, 'error_code', v_zone.error_code,
+      'error_ar', CASE v_zone.error_code
+        WHEN 'pickup_outside_supported_zone' THEN 'موقع الاستلام خارج مناطق التوصيل'
+        WHEN 'ambiguous_zone'                THEN 'تداخل في مناطق التوصيل — يرجى التواصل مع الدعم'
+        ELSE v_zone.error_code
+      END);
   END IF;
 
-  -- Haversine distance (straight-line, km) — declared temporary fallback.
-  -- Road-routing integration will replace this when available.
-  v_km := haversine_km(
-    p_pickup_lat::double precision, p_pickup_lng::double precision,
-    p_dest_lat::double precision,   p_dest_lng::double precision
-  );
+  v_km := haversine_km(p_pickup_lat::double precision, p_pickup_lng::double precision,
+                       p_dest_lat::double precision,   p_dest_lng::double precision);
 
-  -- Find matching price range in zone
+  -- Find matching range
   n := jsonb_array_length(v_zone.km_ranges);
   FOR i IN 0..(n - 1) LOOP
-    r    := v_zone.km_ranges -> i;
-    r_to := (r ->> 'to')::NUMERIC;
+    r_to := (v_zone.km_ranges -> i ->> 'to')::NUMERIC;
     IF r_to > best_to THEN best_to := r_to; END IF;
   END LOOP;
-
   FOR i IN 0..(n - 1) LOOP
     r      := v_zone.km_ranges -> i;
     r_from := (r ->> 'from')::NUMERIC;
     r_to   := (r ->> 'to')::NUMERIC;
     IF v_km >= r_from AND (v_km < r_to OR (r_to = best_to AND v_km = r_to)) THEN
-      v_price     := (r ->> 'price')::NUMERIC;
+      v_price      := (r ->> 'price')::NUMERIC;
       v_range_from := r_from;
       v_range_to   := r_to;
       EXIT;
@@ -317,30 +304,25 @@ BEGIN
 
   IF v_price IS NULL THEN
     RETURN json_build_object(
-      'ok',          false,
-      'error',       format('Distance %.2f km is not covered by any pricing range in zone "%s"', v_km, v_zone.name),
-      'error_ar',    'المسافة لا تغطيها أي شريحة تسعير في هذه المنطقة',
-      'error_code',  'pricing_not_configured',
-      'zone_id',     v_zone.id,
-      'zone_name',   v_zone.name,
-      'distance_km', ROUND(v_km, 2)
+      'ok', false, 'error_code', 'distance_out_of_range',
+      'zone_id',    v_zone.zone_id,   'zone_name', v_zone.zone_name,
+      'distance_km', ROUND(v_km::NUMERIC, 2),
+      'error_ar', 'المسافة خارج نطاق التسعير المحدد لهذه المنطقة'
     );
   END IF;
 
-  v_rider_earning := v_price - v_platform_fee;
-
   RETURN json_build_object(
     'ok',                  true,
-    'zone_id',             v_zone.id,
-    'zone_name',           v_zone.name,
-    'distance_km',         ROUND(v_km, 2),
+    'zone_id',             v_zone.zone_id,
+    'zone_name',           v_zone.zone_name,
+    'distance_km',         ROUND(v_km::NUMERIC, 2),
     'store_total_amount',  v_price,
     'platform_fee_amount', v_platform_fee,
-    'rider_earning_amount', v_rider_earning,
+    'rider_earning_amount', v_price - v_platform_fee,
     'currency',            COALESCE(v_zone.currency, 'EGP'),
     'range_from_km',       v_range_from,
     'range_to_km',         v_range_to,
-    'distance_note',       'haversine_straight_line — road routing not yet integrated'
+    'distance_source',     'haversine_straight_line'
   );
 END;
 $$;
@@ -349,13 +331,12 @@ GRANT  EXECUTE ON FUNCTION get_delivery_quote(NUMERIC, NUMERIC, NUMERIC, NUMERIC
 REVOKE EXECUTE ON FUNCTION get_delivery_quote(NUMERIC, NUMERIC, NUMERIC, NUMERIC) FROM anon;
 
 COMMENT ON FUNCTION get_delivery_quote(NUMERIC, NUMERIC, NUMERIC, NUMERIC) IS
-  'Trusted server-side delivery price quote. Zone is matched by pickup point. Distance is haversine (temporary fallback — replace with road routing). Returns {ok, zone_id, zone_name, distance_km, store_total_amount, platform_fee_amount, rider_earning_amount, currency, range_from_km, range_to_km} or error JSON.';
+  'Preview quote — does not store. Zone matched by pickup point; drop-off may be outside zone. '
+  'Call create_delivery_quote at submit time for a stored, binding quote.';
 
--- ─── 6. Update calculate_delivery_pricing_on_insert trigger ─────────────────
---
--- Replaces the global-formula version applied in migration 20260620020000.
--- Now uses zone-based lookup: find active zone by pickup point → haversine
--- distance → km_range price from that zone's JSONB → write payout_amount.
+-- ─── 7. Update calculate_delivery_pricing_on_insert (zone-based, pre-quote) ──
+-- This version handles the case where quote_id is not yet used (migration 90000
+-- adds quote-aware version). Kept here so the trigger works before 90000 is applied.
 
 CREATE OR REPLACE FUNCTION calculate_delivery_pricing_on_insert()
 RETURNS TRIGGER
@@ -364,59 +345,36 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_zone   RECORD;
-  v_km     NUMERIC;
-  v_price  NUMERIC;
+  v_zone  RECORD;
+  v_km    NUMERIC;
+  v_price NUMERIC;
 BEGIN
   IF NEW.pickup_lat IS NULL OR NEW.pickup_lng IS NULL
      OR NEW.dropoff_lat IS NULL OR NEW.dropoff_lng IS NULL THEN
     RAISE EXCEPTION 'pickup_lat, pickup_lng, dropoff_lat, dropoff_lng are required';
   END IF;
 
-  -- Find active zone by pickup point
-  SELECT dz.id, dz.name, dz.km_ranges
-  INTO   v_zone
-  FROM   delivery_zones dz
-  WHERE  dz.is_active = true
-    AND  point_in_zone_jsonb(
-           NEW.pickup_lat::NUMERIC,
-           NEW.pickup_lng::NUMERIC,
-           dz.polygons
-         )
-  ORDER  BY dz.priority DESC, dz.created_at DESC
-  LIMIT  1;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Pickup location is outside all supported delivery zones. Contact admin to add this area.';
+  v_zone := _resolve_pickup_zone(NEW.pickup_lat::NUMERIC, NEW.pickup_lng::NUMERIC);
+  IF v_zone.error_code IS NOT NULL THEN
+    RAISE EXCEPTION 'Delivery rejected: % — configure zones via Admin dashboard', v_zone.error_code;
   END IF;
 
-  -- Haversine distance (straight-line — temporary fallback)
-  v_km := haversine_km(
-    NEW.pickup_lat::double precision, NEW.pickup_lng::double precision,
-    NEW.dropoff_lat::double precision, NEW.dropoff_lng::double precision
-  );
-
+  v_km    := haversine_km(NEW.pickup_lat, NEW.pickup_lng, NEW.dropoff_lat, NEW.dropoff_lng);
   v_price := lookup_zone_price_from_jsonb(v_zone.km_ranges, v_km::NUMERIC);
 
   IF v_price IS NULL THEN
     RAISE EXCEPTION
-      'Distance %.2f km is not covered by any pricing range in zone "%" — configure ranges in Admin.',
-      v_km, v_zone.name;
+      'Distance %.2f km is not covered by any active pricing range in zone "%s". Configure ranges via Admin.',
+      v_km, v_zone.zone_name;
   END IF;
 
-  -- Server overwrites client-supplied payout_amount
   NEW.payout_amount    := v_price;
-  NEW.commission_amount := NULL;  -- set at completion by complete_delivery_atomic
-
+  NEW.commission_amount := NULL;
   RETURN NEW;
 END;
 $$;
 
--- ─── 7. Replace the global lookup_delivery_price with a clear deprecation stub ─
---
--- The global delivery_pricing table is now LEGACY (PricesTab in Admin).
--- Pricing is controlled via delivery_zones.km_ranges per zone.
--- This stub raises an informative error if called directly.
+-- ─── 8. Deprecate global lookup_delivery_price ────────────────────────────────
 
 CREATE OR REPLACE FUNCTION lookup_delivery_price(p_km NUMERIC)
 RETURNS NUMERIC
@@ -427,23 +385,15 @@ AS $$
 BEGIN
   RAISE EXCEPTION
     'lookup_delivery_price is deprecated. Zone-based pricing is now handled by '
-    'lookup_zone_price_from_jsonb() and the calculate_delivery_pricing_on_insert trigger. '
+    'lookup_zone_price_from_jsonb() + _resolve_pickup_zone(). '
     'Configure pricing via delivery_zones.km_ranges in the Admin dashboard.';
 END;
 $$;
 
 REVOKE EXECUTE ON FUNCTION lookup_delivery_price(NUMERIC) FROM PUBLIC, anon, authenticated;
+COMMENT ON FUNCTION lookup_delivery_price(NUMERIC) IS 'DEPRECATED — raises exception. Use zone-based RPCs.';
 
-COMMENT ON FUNCTION lookup_delivery_price(NUMERIC) IS
-  'DEPRECATED — replaced by zone-based pricing. Raises exception if called. Do not use.';
-
--- ─── 8. delivery_quotes table ────────────────────────────────────────────────
---
--- Stores short-lived trusted quotes. Delivery creation should reference a
--- valid quote. An expired or already-used quote must be rejected.
--- Note: quote-based delivery creation requires a separate migration to:
---   (a) add quote_id column to deliveries, and
---   (b) update the delivery insert flow to validate and consume quotes.
+-- ─── 9. delivery_quotes table ─────────────────────────────────────────────────
 
 CREATE TABLE IF NOT EXISTS delivery_quotes (
   id                   UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -457,10 +407,12 @@ CREATE TABLE IF NOT EXISTS delivery_quotes (
   dest_lat             NUMERIC     NOT NULL,
   dest_lng             NUMERIC     NOT NULL,
   distance_km          NUMERIC     NOT NULL,
+  distance_source      TEXT        NOT NULL DEFAULT 'haversine_straight_line',
   store_total_amount   NUMERIC     NOT NULL CHECK (store_total_amount > 0),
   platform_fee_amount  NUMERIC     NOT NULL CHECK (platform_fee_amount >= 0),
   rider_earning_amount NUMERIC     NOT NULL CHECK (rider_earning_amount >= 0),
   currency             TEXT        NOT NULL DEFAULT 'EGP',
+  pricing_version      TEXT        NOT NULL,  -- md5 of km_ranges at quote time
   expires_at           TIMESTAMPTZ NOT NULL DEFAULT NOW() + INTERVAL '10 minutes',
   used_at              TIMESTAMPTZ NULL,
   delivery_id          UUID        NULL,
@@ -469,46 +421,33 @@ CREATE TABLE IF NOT EXISTS delivery_quotes (
 
 ALTER TABLE delivery_quotes ENABLE ROW LEVEL SECURITY;
 
--- Stores can only see their own quotes
-CREATE POLICY "store_own_quotes" ON delivery_quotes
+CREATE POLICY "store_see_own_quotes" ON delivery_quotes
   FOR SELECT USING (store_user_id = auth.uid());
 
--- Quotes are created only via the get_delivery_quote RPC (service_role context)
-CREATE POLICY "service_role_insert_quotes" ON delivery_quotes
-  FOR INSERT WITH CHECK (true);
-
 COMMENT ON TABLE delivery_quotes IS
-  'Short-lived trusted price quotes (10 min TTL). Created by get_delivery_quote RPC. Delivery creation should reference and consume a valid unexpired quote.';
+  'Short-lived (10 min) trusted price quotes. Zone and distance locked at creation. '
+  'Delivery creation must consume a valid unexpired quote via the trigger in migration 90000.';
+COMMENT ON COLUMN delivery_quotes.pricing_version    IS 'md5(km_ranges::TEXT) at quote creation time — proves which Admin pricing was in effect.';
+COMMENT ON COLUMN delivery_quotes.store_total_amount IS 'Total store delivery price (EGP) — snapshot, immutable after creation.';
+COMMENT ON COLUMN delivery_quotes.platform_fee_amount IS '5 EGP platform fee, taken from store_total_amount. Do not add again.';
+COMMENT ON COLUMN delivery_quotes.rider_earning_amount IS 'store_total_amount - platform_fee_amount. Pre-commission rider earning.';
 
-COMMENT ON COLUMN delivery_quotes.store_total_amount   IS 'Total store delivery price (what the store pays). Equals zone km_range price.';
-COMMENT ON COLUMN delivery_quotes.platform_fee_amount  IS 'Platform fee deducted from store_total_amount (5 EGP). Do not add again.';
-COMMENT ON COLUMN delivery_quotes.rider_earning_amount IS 'store_total_amount - platform_fee_amount. Driver/rider receives this (before commission).';
+-- ─── 10. delivery_pricing table — mark LEGACY ─────────────────────────────────
 
--- ─── 9. RLS for delivery_zones — read access for authenticated users ──────────
---
--- Stores need to read zone names for display. Zone geometry and km_ranges
--- are readable but not modifiable by non-admins (mutations via Admin dashboard).
+COMMENT ON TABLE delivery_pricing IS
+  'LEGACY: Global pricing tiers, superseded by delivery_zones.km_ranges. '
+  'Admin Prices tab still uses this. Do not use for server-side pricing decisions.';
+
+-- ─── 11. RLS: authenticated can read active zones (for zone name display) ─────
 
 DO $$
 BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM pg_policies
-    WHERE schemaname = 'public' AND tablename = 'delivery_zones' AND policyname = 'authenticated_read_zones'
+    WHERE schemaname = 'public' AND tablename = 'delivery_zones'
+      AND policyname = 'authenticated_read_zones'
   ) THEN
-    CREATE POLICY "authenticated_read_zones" ON delivery_zones
-      FOR SELECT USING (true);
+    CREATE POLICY "authenticated_read_zones" ON delivery_zones FOR SELECT USING (true);
   END IF;
 END;
 $$;
-
--- ─── 10. Clean up the delivery_pricing legacy table ───────────────────────────
---
--- The `delivery_pricing` table is now LEGACY (global pricing, no zone awareness).
--- The Admin "Prices" tab still reads/writes it — DO NOT DROP the table.
--- The trigger and RPCs no longer use it.
--- Future work: redirect PricesTab to zone-based pricing or retire the tab.
--- Leave the existing test row (0–5km = 5 EGP) as-is; it is informational only.
-
-COMMENT ON TABLE delivery_pricing IS
-  'LEGACY: Global delivery pricing tiers. Superseded by zone-based pricing in delivery_zones.km_ranges. '
-  'The Admin Prices tab still uses this table. Do not use for server-side pricing decisions.';

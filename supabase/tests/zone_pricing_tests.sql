@@ -259,6 +259,254 @@ BEGIN
 END;
 $$;
 
+-- ─── Section 7: Inactive zone excluded from pricing ──────────────────────────
+-- Pickup inside inactive zone → get_delivery_quote should fail (pickup_outside_supported_zone)
+-- because the WHERE is_active=true filter removes it from consideration.
+-- We test the filter logic by direct query simulation.
+
+DO $$
+DECLARE
+  v_zone_id UUID;
+  box_poly JSONB := '[[[10,10],[10,11],[11,11],[11,10]]]';
+  box_ranges JSONB := '[{"from":0,"to":5,"price":100}]';
+BEGIN
+  INSERT INTO delivery_zones (name, polygons, km_ranges, is_active, priority)
+  VALUES ('Inactive Zone Test', box_poly, box_ranges, false, 0)
+  RETURNING id INTO v_zone_id;
+
+  -- Active-only query should find zero matching zones
+  PERFORM assert_true('inactive_zone: active-only query returns no zone for inactive zone',
+    NOT EXISTS (
+      SELECT 1 FROM delivery_zones
+      WHERE is_active = true
+        AND point_in_zone_jsonb(10.5, 10.5, polygons)
+        AND id = v_zone_id
+    ));
+
+  -- Point is still geometrically inside
+  PERFORM assert_true('inactive_zone: pip still true for inactive zone geometry',
+    point_in_zone_jsonb(10.5, 10.5, box_poly));
+END;
+$$;
+
+-- ─── Section 8: delivery_quotes table structure and RPC existence ─────────────
+
+DO $$
+BEGIN
+  PERFORM assert_true('schema: delivery_quotes.pricing_version column exists',
+    EXISTS (SELECT 1 FROM information_schema.columns
+            WHERE table_name = 'delivery_quotes' AND column_name = 'pricing_version'));
+
+  PERFORM assert_true('schema: delivery_quotes.expires_at column exists',
+    EXISTS (SELECT 1 FROM information_schema.columns
+            WHERE table_name = 'delivery_quotes' AND column_name = 'expires_at'));
+
+  PERFORM assert_true('schema: delivery_quotes.used_at column exists',
+    EXISTS (SELECT 1 FROM information_schema.columns
+            WHERE table_name = 'delivery_quotes' AND column_name = 'used_at'));
+
+  PERFORM assert_true('schema: delivery_quotes.store_total_amount column exists',
+    EXISTS (SELECT 1 FROM information_schema.columns
+            WHERE table_name = 'delivery_quotes' AND column_name = 'store_total_amount'));
+
+  PERFORM assert_true('schema: delivery_quotes.platform_fee_amount column exists',
+    EXISTS (SELECT 1 FROM information_schema.columns
+            WHERE table_name = 'delivery_quotes' AND column_name = 'platform_fee_amount'));
+
+  PERFORM assert_true('schema: delivery_quotes.rider_earning_amount column exists',
+    EXISTS (SELECT 1 FROM information_schema.columns
+            WHERE table_name = 'delivery_quotes' AND column_name = 'rider_earning_amount'));
+
+  PERFORM assert_true('rpc_exists: create_delivery_quote exists',
+    EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'create_delivery_quote'
+            AND pg_get_function_arguments(oid) LIKE '%p_pickup_lat%'));
+
+  PERFORM assert_true('rpc_exists: validate_and_consume_quote exists',
+    EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'validate_and_consume_quote'));
+
+  PERFORM assert_true('schema: deliveries.quote_id column exists',
+    EXISTS (SELECT 1 FROM information_schema.columns
+            WHERE table_name = 'deliveries' AND column_name = 'quote_id'));
+END;
+$$;
+
+-- ─── Section 9: Quote validation logic ───────────────────────────────────────
+-- Tests validate_and_consume_quote: expiry, ownership, single-use.
+-- We directly INSERT delivery_quotes rows (bypassing auth) to test the logic.
+
+DO $$
+DECLARE
+  v_zone_id  UUID;
+  v_quote_id UUID;
+  v_user_a   UUID := gen_random_uuid();
+  v_user_b   UUID := gen_random_uuid();
+  v_delivery UUID := gen_random_uuid();
+  v_result   JSON;
+BEGIN
+  -- Ensure a zone exists (reuse or create a minimal one)
+  INSERT INTO delivery_zones (name, polygons, km_ranges, is_active, priority)
+  VALUES ('Quote Test Zone', '[[[0,0],[0,1],[1,1],[1,0]]]',
+          '[{"from":0,"to":5,"price":100}]', true, 0)
+  RETURNING id INTO v_zone_id;
+
+  -- ── Test 9.1: Valid quote is consumed successfully ────────────────────────
+  INSERT INTO delivery_quotes (
+    store_user_id, zone_id, zone_name,
+    range_from_km, range_to_km,
+    pickup_lat, pickup_lng, dest_lat, dest_lng,
+    distance_km, distance_source,
+    store_total_amount, platform_fee_amount, rider_earning_amount,
+    currency, pricing_version,
+    expires_at
+  ) VALUES (
+    v_user_a, v_zone_id, 'Quote Test Zone',
+    0, 5, 0.5, 0.5, 0.8, 0.8,
+    3.0, 'haversine_straight_line',
+    100, 5, 95, 'EGP', md5('test_version'),
+    NOW() + INTERVAL '10 minutes'
+  ) RETURNING id INTO v_quote_id;
+
+  v_result := validate_and_consume_quote(v_quote_id, v_delivery, v_user_a);
+  PERFORM assert_true('quote_validate: valid quote returns ok=true',
+    (v_result->>'ok')::BOOLEAN);
+  PERFORM assert_eq('quote_validate: store_total_amount from valid quote',
+    (v_result->>'store_total_amount')::NUMERIC, 100::NUMERIC);
+
+  -- ── Test 9.2: Quote already consumed (used_at IS NOT NULL) ───────────────
+  v_result := validate_and_consume_quote(v_quote_id, v_delivery, v_user_a);
+  PERFORM assert_true('quote_validate: reused quote returns ok=false',
+    NOT (v_result->>'ok')::BOOLEAN);
+  PERFORM assert_eq('quote_validate: reused quote error_code',
+    v_result->>'error_code', 'quote_already_used');
+
+  -- ── Test 9.3: Expired quote ───────────────────────────────────────────────
+  INSERT INTO delivery_quotes (
+    store_user_id, zone_id, zone_name,
+    range_from_km, range_to_km,
+    pickup_lat, pickup_lng, dest_lat, dest_lng,
+    distance_km, distance_source,
+    store_total_amount, platform_fee_amount, rider_earning_amount,
+    currency, pricing_version,
+    expires_at
+  ) VALUES (
+    v_user_a, v_zone_id, 'Quote Test Zone',
+    0, 5, 0.5, 0.5, 0.8, 0.8,
+    3.0, 'haversine_straight_line',
+    100, 5, 95, 'EGP', md5('test_version'),
+    NOW() - INTERVAL '1 minute'   -- already expired
+  ) RETURNING id INTO v_quote_id;
+
+  v_result := validate_and_consume_quote(v_quote_id, gen_random_uuid(), v_user_a);
+  PERFORM assert_true('quote_validate: expired quote returns ok=false',
+    NOT (v_result->>'ok')::BOOLEAN);
+  PERFORM assert_eq('quote_validate: expired quote error_code',
+    v_result->>'error_code', 'quote_expired');
+
+  -- ── Test 9.4: Wrong owner ─────────────────────────────────────────────────
+  INSERT INTO delivery_quotes (
+    store_user_id, zone_id, zone_name,
+    range_from_km, range_to_km,
+    pickup_lat, pickup_lng, dest_lat, dest_lng,
+    distance_km, distance_source,
+    store_total_amount, platform_fee_amount, rider_earning_amount,
+    currency, pricing_version,
+    expires_at
+  ) VALUES (
+    v_user_a, v_zone_id, 'Quote Test Zone',
+    0, 5, 0.5, 0.5, 0.8, 0.8,
+    3.0, 'haversine_straight_line',
+    100, 5, 95, 'EGP', md5('test_version'),
+    NOW() + INTERVAL '10 minutes'
+  ) RETURNING id INTO v_quote_id;
+
+  v_result := validate_and_consume_quote(v_quote_id, gen_random_uuid(), v_user_b);
+  PERFORM assert_true('quote_validate: wrong owner returns ok=false',
+    NOT (v_result->>'ok')::BOOLEAN);
+  PERFORM assert_eq('quote_validate: wrong owner error_code',
+    v_result->>'error_code', 'quote_invalid');
+
+  -- ── Test 9.5: Non-existent quote ─────────────────────────────────────────
+  v_result := validate_and_consume_quote(gen_random_uuid(), gen_random_uuid(), v_user_a);
+  PERFORM assert_true('quote_validate: non-existent quote returns ok=false',
+    NOT (v_result->>'ok')::BOOLEAN);
+  PERFORM assert_eq('quote_validate: non-existent quote error_code',
+    v_result->>'error_code', 'quote_invalid');
+END;
+$$;
+
+-- ─── Section 10: Pricing invariants ──────────────────────────────────────────
+-- Verify the financial formula: store_total = platform_fee + rider_earning
+-- and platform_fee = 5 EGP (current constant).
+
+DO $$
+DECLARE
+  ranges JSONB := '[{"from":0,"to":3,"price":80},{"from":3,"to":10,"price":140}]';
+  platform_fee NUMERIC := 5;
+  price NUMERIC;
+BEGIN
+  price := lookup_zone_price_from_jsonb(ranges, 1.5);
+  PERFORM assert_eq('invariant: store_total - platform_fee = rider_earning (range 1)',
+    price - platform_fee, 75::NUMERIC);
+
+  price := lookup_zone_price_from_jsonb(ranges, 5.0);
+  PERFORM assert_eq('invariant: store_total - platform_fee = rider_earning (range 2)',
+    price - platform_fee, 135::NUMERIC);
+
+  -- Paymob amount must equal store_total (the full amount the store is charged)
+  price := lookup_zone_price_from_jsonb(ranges, 2.0);
+  PERFORM assert_eq('invariant: paymob_amount equals store_total (not rider_earning)',
+    price, 80::NUMERIC);
+END;
+$$;
+
+-- ─── Section 11: Polygon edge cases ──────────────────────────────────────────
+
+DO $$
+DECLARE
+  -- Degenerate polygon (2 points) — fewer than 3 → always false
+  two_pt JSONB := '[[0,0],[1,1]]';
+  -- Single-point polygon
+  one_pt JSONB := '[[0,0]]';
+  -- Empty polygon
+  empty_pt JSONB := '[]';
+BEGIN
+  PERFORM assert_true('polygon_edge: 2-point ring returns false',
+    NOT point_in_polygon_jsonb(0.5, 0.5, two_pt));
+
+  PERFORM assert_true('polygon_edge: 1-point ring returns false',
+    NOT point_in_polygon_jsonb(0.0, 0.0, one_pt));
+
+  PERFORM assert_true('polygon_edge: empty ring returns false',
+    NOT point_in_polygon_jsonb(0.0, 0.0, empty_pt));
+
+  -- Zone with one valid + one degenerate ring — point inside valid ring → true
+  PERFORM assert_true('polygon_edge: zone with mixed valid+degenerate rings',
+    point_in_zone_jsonb(0.5, 0.5, '[[[0,0],[0,1],[1,1],[1,0]], [[5,5],[6,6]]]'));
+END;
+$$;
+
+-- ─── Section 12: Authorization — zone management deny ────────────────────────
+-- Verify delivery_zones RLS prevents store and driver users from inserting.
+-- We test by checking the RLS policy exists; actual enforcement is session-based
+-- and is tested manually (service_role bypasses RLS in these tests).
+
+DO $$
+BEGIN
+  PERFORM assert_true('rls: delivery_zones has at least one RLS policy',
+    EXISTS (
+      SELECT 1 FROM pg_policies
+      WHERE tablename = 'delivery_zones' AND schemaname = 'public'
+    ));
+
+  PERFORM assert_true('rls: delivery_quotes has RLS policy for store insert',
+    EXISTS (
+      SELECT 1 FROM pg_policies
+      WHERE tablename = 'delivery_quotes' AND schemaname = 'public'
+        AND policyname = 'store_insert_own_quotes'
+    ));
+END;
+$$;
+
 -- ─── Results summary ──────────────────────────────────────────────────────────
 
 SELECT

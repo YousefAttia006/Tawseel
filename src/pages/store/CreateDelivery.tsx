@@ -116,18 +116,59 @@ export default function CreateDelivery() {
       toast.error('Please enter the written dropoff address');
       return;
     }
-    if (!price.finalPrice) {
-      toast.error('Could not calculate delivery price. Check pickup and dropoff locations.');
+    if (!pickup.lat || !pickup.lng) {
+      toast.error('Pickup location is required');
       return;
     }
 
     setLoading(true);
     let deliveryId: string | null = null;
     try {
-      // STEP 1 — Create the delivery row NOW, before opening the payment sheet.
+      // STEP 1 — Create a fresh binding quote at submit time.
+      // get_delivery_quote (in the hook) is for preview only and does not store.
+      // create_delivery_quote stores an immutable 10-minute snapshot.
+      // This ensures the price cannot be manipulated by the client.
+      const { data: quoteData, error: quoteError } = await supabase.rpc('create_delivery_quote', {
+        p_pickup_lat: pickup.lat,
+        p_pickup_lng: pickup.lng,
+        p_dest_lat:   dropoff.lat,
+        p_dest_lng:   dropoff.lng,
+      });
+
+      if (quoteError || !quoteData) {
+        throw new Error('Could not get a price quote. Please try again.');
+      }
+
+      const quote = quoteData as {
+        ok: boolean;
+        quote_id?: string;
+        store_total_amount?: number;
+        error_code?: string;
+        error_ar?: string;
+      };
+
+      if (!quote.ok || !quote.quote_id || !quote.store_total_amount) {
+        const code = quote.error_code ?? 'unknown';
+        if (code === 'pickup_outside_supported_zone') {
+          toast.error('Your pickup location is outside our delivery areas. Contact support to expand coverage.');
+        } else if (code === 'distance_out_of_range') {
+          toast.error('The destination is too far for this pickup area. Check available zones with support.');
+        } else if (code === 'ambiguous_zone') {
+          toast.error('Zone configuration issue — please contact support.');
+        } else {
+          toast.error('Could not calculate delivery price. Check pickup and dropoff locations.');
+        }
+        return;
+      }
+
+      const quoteId = quote.quote_id;
+      const quotedAmount = quote.store_total_amount;
+
+      // STEP 2 — Create the delivery row NOW, before opening the payment sheet.
       // Network is healthy here. After the native payment VC closes, iOS suspends
       // WKWebView's URLSession so any fetch() throws "TypeError: Load failed".
-      // Creating the delivery first means we only need navigate() after payment — no network.
+      // quote_id binds the delivery to the immutable pricing snapshot.
+      // The DB trigger validates and consumes the quote, sets payout_amount from snapshot.
       const { data: newDelivery, error: deliveryError } = await supabase.from('deliveries').insert({
         store_user_id: user.id,
         pickup_address: pickup.address,
@@ -146,18 +187,20 @@ export default function CreateDelivery() {
         cash_amount: isCash && cashAmount ? parseFloat(cashAmount) : 0,
         status: 'pending',
         dispatch_mode: 'standard',
-        payout_amount: price.finalPrice || 0,
+        payout_amount: quotedAmount,  // overwritten by trigger from quote snapshot
         payment_status: 'unpaid',
+        quote_id: quoteId,
       }).select('id').single();
 
       if (deliveryError || !newDelivery) throw deliveryError ?? new Error('Failed to create delivery');
       deliveryId = newDelivery.id;
 
-      // STEP 2 — Create payment intent linked to the delivery
+      // STEP 3 — Create payment intent linked to the delivery.
+      // Amount comes from the trusted quote, not from client calculation.
       const { data, error } = await supabase.functions.invoke('create-paymob-intent', {
         body: {
           intent_type: 'delivery_payment',
-          amount_egp: price.finalPrice,
+          amount_egp: quotedAmount,
           delivery_id: deliveryId,
           return_to: `/store/track/${deliveryId}`,
           native: Capacitor.isNativePlatform(),
@@ -289,6 +332,8 @@ export default function CreateDelivery() {
     );
   }
 
+  // canSubmit: require a valid server quote (finalPrice set, not out-of-zone).
+  // The actual binding quote is fetched fresh at submit time (create_delivery_quote).
   const canSubmit = !loading
     && !!pickup.address
     && !!dropoff.address
@@ -297,7 +342,8 @@ export default function CreateDelivery() {
     && !!dropoffText.trim()
     && !!customerPhone.trim()
     && !!price.finalPrice
-    && !price.outOfZone;
+    && !price.outOfZone
+    && !price.loading;
 
   return (
     <div className="min-h-[100dvh] bg-background safe-top pb-nav">

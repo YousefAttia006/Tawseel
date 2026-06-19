@@ -116,8 +116,15 @@ Deno.serve(async (req: Request) => {
         .select("refund_status")
         .eq("id", intent.id)
         .maybeSingle();
-      if (latest?.refund_status === "refunded" || latest?.refund_status === "credited") {
-        return json({ success: true, cancelled: true, refunded: true, reason: "already_processed", refund_status: latest.refund_status });
+      const rs = latest?.refund_status;
+      if (rs === "refunded" || rs === "credited") {
+        return json({ success: true, cancelled: true, refunded: true, reason: "already_processed", refund_status: rs });
+      }
+      if (rs === "requires_review") {
+        return json({ success: true, cancelled: true, refunded: false, reason: "requires_manual_review" });
+      }
+      if (rs === "failed") {
+        return json({ success: true, cancelled: true, refunded: false, reason: "failed" });
       }
       return json({ error: "Refund already in progress. Please try again shortly." }, 409);
     }
@@ -151,16 +158,16 @@ Deno.serve(async (req: Request) => {
 
     // mode === "refund" — call Paymob refund API
     const transactionId = claimed.paymob_transaction_id;
+
     if (!transactionId) {
-      // Release the claim since we cannot process it; surface for manual review
-      await supabase.from("payment_intents").update({ refund_status: null }).eq("id", claimed.id);
+      // No Paymob transaction recorded — flag for manual review (terminal state, not retryable).
+      await supabase.from("payment_intents")
+        .update({ refund_status: "requires_review" }).eq("id", claimed.id);
       console.error("[refund-delivery] no paymob_transaction_id for intent", claimed.id);
       return json({
-        success: true,
-        cancelled: true,
-        refunded: false,
-        reason: "no_transaction_id",
-        refund_error: "Order cancelled. We couldn't find the card transaction to refund automatically — our team will refund it manually.",
+        success: true, cancelled: true, refunded: false,
+        reason: "requires_manual_review",
+        refund_error: "Order cancelled. We couldn't find the card transaction automatically — our team will refund it manually.",
       });
     }
 
@@ -183,18 +190,21 @@ Deno.serve(async (req: Request) => {
     console.log("[refund-delivery] Paymob refund response:", refundRes.status, JSON.stringify(refundData));
 
     if (!refundRes.ok || refundData.success === false) {
-      // Release the claim so it can be retried or handled manually
-      await supabase.from("payment_intents").update({ refund_status: null }).eq("id", claimed.id);
-      const msg = String(
-        (refundData as Record<string, unknown>)?.message ||
-        (refundData as Record<string, unknown>)?.detail ||
-        `Paymob refund failed (HTTP ${refundRes.status})`,
-      );
+      // 404 / "not found" → safe to mark failed (no charge exists in Paymob — retryable).
+      // Any other Paymob error → requires_review (transaction exists but couldn't be refunded —
+      // retrying blindly risks double-refund, so flag for manual action).
+      const isNotFound = refundRes.status === 404 ||
+        String(refundData.detail || "").toLowerCase().includes("not found");
+      const newState = isNotFound ? "failed" : "requires_review";
+
+      await supabase.from("payment_intents")
+        .update({ refund_status: newState }).eq("id", claimed.id);
+
+      const msg = String(refundData?.message || refundData?.detail ||
+        `Paymob refund failed (HTTP ${refundRes.status})`);
       return json({
-        success: true,
-        cancelled: true,
-        refunded: false,
-        reason: "paymob_error",
+        success: true, cancelled: true, refunded: false,
+        reason: newState,
         refund_error: msg,
       }, 200);
     }

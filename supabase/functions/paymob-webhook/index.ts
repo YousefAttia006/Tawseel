@@ -185,31 +185,17 @@ Deno.serve(async (req: Request) => {
       return new Response("OK", { status: 200 });
     }
 
-    // Idempotency: if intent is already in a terminal state, do nothing.
+    // Idempotency for card_save: if already terminal, skip.
+    // delivery_payment idempotency is enforced inside process_paymob_payment RPC.
     const currentStatus = String(intent.status || "");
-    if (currentStatus === "paid" || currentStatus === "card_saved" || currentStatus === "failed") {
-      console.warn("Webhook for already-terminal intent", intent.id, "status:", currentStatus, "— ignoring");
+    if (intent.intent_type === "card_save" &&
+        (currentStatus === "card_saved" || currentStatus === "failed")) {
+      console.warn("[paymob-webhook] Already-terminal card_save intent", intent.id, "— ignoring");
       return new Response("OK", { status: 200 });
     }
 
-    // Amount + currency validation — block if webhook doesn't match stored intent
     const webhookAmountCents = Number(obj.amount_cents ?? 0);
-    const webhookCurrency = String(obj.currency || "").toUpperCase();
-    const storedAmountCents = Number(intent.amount_cents ?? 0);
-    const storedCurrency = String(intent.currency || "EGP").toUpperCase();
-
-    if (
-      intent.intent_type === "delivery_payment" &&
-      (webhookAmountCents !== storedAmountCents || webhookCurrency !== storedCurrency)
-    ) {
-      console.error(
-        "Webhook amount/currency mismatch. Intent:", intent.id,
-        "expected:", storedAmountCents, storedCurrency,
-        "received:", webhookAmountCents, webhookCurrency,
-      );
-      // Return 200 to Paymob (don't retry), but do not process payment
-      return new Response("OK", { status: 200 });
-    }
+    const webhookCurrency = String(obj.currency || "EGP").toUpperCase();
 
     if (paymobNumericOrderId && intent.paymob_order_id !== paymobNumericOrderId) {
       await supabase
@@ -218,7 +204,8 @@ Deno.serve(async (req: Request) => {
         .eq("id", intent.id);
     }
 
-    if (!success) {
+    // ── card_save failure (no RPC) ────────────────────────────────────────────
+    if (!success && intent.intent_type === "card_save") {
       await supabase
         .from("payment_intents")
         .update({ status: "failed", paymob_transaction_id: transactionId })
@@ -261,47 +248,31 @@ Deno.serve(async (req: Request) => {
             .from("payment_intents")
             .update({ paymob_transaction_id: transactionId })
             .eq("id", intent.id);
-          console.warn("card_save transaction OK but no token yet — waiting for TOKEN callback");
+          console.warn("[paymob-webhook] card_save OK but no token yet — waiting for TOKEN callback");
         }
       }
-    } else {
-      // delivery_payment — mark intent paid
-      await supabase
-        .from("payment_intents")
-        .update({ status: "paid", paymob_transaction_id: transactionId })
-        .eq("id", intent.id);
-
-      // Activate the delivery only if it is still in the expected state.
-      // Guards against late or duplicate webhooks reopening a cancelled/delivered order.
-      if (intent.delivery_id) {
-        const { data: delivery } = await supabase
-          .from("deliveries")
-          .select("status, payment_status")
-          .eq("id", intent.delivery_id as string)
-          .maybeSingle();
-
-        if (delivery && delivery.status === "pending" && delivery.payment_status !== "paid") {
-          await supabase
-            .from("deliveries")
-            .update({ status: "finding_driver", payment_status: "paid" })
-            .eq("id", intent.delivery_id as string);
-
-          await supabase.from("order_status_history").insert({
-            delivery_id: intent.delivery_id,
-            status: "finding_driver",
-            changed_by: intent.user_id,
-          });
-        } else {
-          console.warn(
-            "Webhook: delivery", intent.delivery_id,
-            "is in status", delivery?.status,
-            "payment_status", delivery?.payment_status,
-            "— skipping status transition",
-          );
-        }
-      }
+      return new Response("OK", { status: 200 });
     }
 
+    // ── delivery_payment: delegate fully to atomic process_paymob_payment RPC ─
+    // The RPC handles: idempotency, amount/currency guard, locking,
+    // payment_intents update, and delivery pending→finding_driver transition —
+    // all inside a single DB transaction.
+    const { data: rpcResult, error: rpcError } = await supabase.rpc("process_paymob_payment", {
+      p_intent_id:      String(intent.id),
+      p_transaction_id: transactionId,
+      p_success:        success,
+      p_amount_cents:   webhookAmountCents,
+      p_currency:       webhookCurrency,
+    });
+
+    if (rpcError) {
+      console.error("[paymob-webhook] process_paymob_payment RPC error:", rpcError);
+      // Return 500 so Paymob retries — do not acknowledge a failed atomic write
+      return new Response("Error", { status: 500 });
+    }
+
+    console.log("[paymob-webhook] process_paymob_payment result:", rpcResult);
     return new Response("OK", { status: 200 });
   } catch (err) {
     console.error("paymob-webhook error:", err);
