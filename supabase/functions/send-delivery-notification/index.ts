@@ -34,6 +34,30 @@ const DRIVER_TEMPLATES: Record<string, { en_title: string; en_body: string; ar_t
   earnings_updated:   { en_title: "Earnings Updated",     en_body: "Your delivery earnings have been added.", ar_title: "تم تحديث الأرباح",  ar_body: "تمت إضافة أرباح توصيلتك." },
 };
 
+// Actor-event authorization matrix.
+// Defines which (actor_role, recipient, event) tuples are permitted for non-service-role callers.
+// service_role callers (internal backend) bypass this matrix — they may send any event.
+//
+// Actor roles: 'store' | 'driver'
+// Events not listed here for a given actor are forbidden — prevents Riders from faking
+// earnings_updated or Stores from sending Rider assignment events.
+const ALLOWED_ACTOR_EVENTS: Record<string, Array<{ recipient: string; event: string }>> = {
+  // Store callers may only notify the Driver about cancellations they initiate.
+  store: [
+    { recipient: "driver", event: "order_cancelled" },
+  ],
+  // Rider callers may notify the Store about lifecycle events they own.
+  driver: [
+    { recipient: "store", event: "driver_found" },
+    { recipient: "store", event: "driver_arriving" },
+    { recipient: "store", event: "driver_arrived" },
+    { recipient: "store", event: "order_picked_up" },
+    { recipient: "store", event: "order_delivered" },
+    { recipient: "store", event: "order_cancelled" },
+    { recipient: "driver", event: "order_cancelled" },  // self-cancel
+  ],
+};
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
 
@@ -87,6 +111,28 @@ Deno.serve(async (req: Request) => {
       return new Response(JSON.stringify({ error: "Forbidden" }), {
         status: 403, headers: { ...CORS, "Content-Type": "application/json" },
       });
+    }
+
+    // Actor-event authorization matrix (non-service-role callers only).
+    // Determines what role the caller has in this delivery, then enforces which
+    // (recipient, event) pairs that role is allowed to trigger.
+    // service_role bypass: backend calls (complete_delivery_atomic, admin flows) send any event.
+    if (!isServiceRole && callerId) {
+      const actorRole = callerId === delivery.store_user_id ? "store"
+                      : callerId === delivery.driver_user_id ? "driver"
+                      : null;
+      if (!actorRole) {
+        return new Response(JSON.stringify({ error: "Forbidden" }), {
+          status: 403, headers: { ...CORS, "Content-Type": "application/json" },
+        });
+      }
+      const allowed = ALLOWED_ACTOR_EVENTS[actorRole] ?? [];
+      const permitted = allowed.some((rule) => rule.recipient === recipient && rule.event === event);
+      if (!permitted) {
+        return new Response(JSON.stringify({
+          error: `Actor role '${actorRole}' is not permitted to send event '${event}' to '${recipient}'`,
+        }), { status: 403, headers: { ...CORS, "Content-Type": "application/json" } });
+      }
     }
 
     // Derive recipient user ID from delivery row — not from caller
