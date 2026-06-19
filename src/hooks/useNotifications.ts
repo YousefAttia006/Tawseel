@@ -1,21 +1,23 @@
 import { supabase } from '@/integrations/supabase/client';
 
 /**
- * Send a delivery event notification via the authorized send-delivery-notification
- * Edge Function. Templates and recipient are server-owned — the client only
- * supplies the delivery_id, event name, and which side (store/driver) to notify.
+ * Trigger processing of TRUSTED notification jobs for a delivery.
+ * Jobs are created server-side by a trigger on delivery_events (only secured
+ * lifecycle RPCs append those). The client supplies ONLY the delivery_id — it
+ * cannot choose the event, recipient, template, title, or body. The deprecated
+ * event/recipient params are accepted but ignored for call-site compatibility.
  */
 async function sendDeliveryNotification(
   deliveryId: string,
-  event: string,
-  recipient: 'store' | 'driver',
+  _event?: string,
+  _recipient?: 'store' | 'driver',
 ) {
   try {
     await supabase.functions.invoke('send-delivery-notification', {
-      body: { delivery_id: deliveryId, event, recipient },
+      body: { delivery_id: deliveryId },
     });
   } catch {
-    // Fail silently — in-app notification already written separately if needed
+    // Fail silently — the durable job remains pending and can be retried/reconciled.
   }
 }
 

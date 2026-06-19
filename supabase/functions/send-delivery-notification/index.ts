@@ -1,186 +1,107 @@
 /**
- * send-delivery-notification — authorized delivery event notifications.
+ * send-delivery-notification — processes TRUSTED notification jobs.
  *
- * Called by Store/Rider clients when a delivery status changes.
- * Authorization: authenticated delivery participant (store or driver) OR service_role.
- * Templates are server-owned — callers cannot supply arbitrary title/body.
- * Recipient is derived from the delivery row — callers cannot choose arbitrary targets.
+ * Notification jobs are created server-side by a trigger on delivery_events
+ * (only secured lifecycle RPCs append those). This function does NOT accept a
+ * caller-supplied event, recipient, title, or body. The caller passes only a
+ * delivery_id (a participant) or a job_id (service_role); all content is derived
+ * from the job's server-owned template.
+ *
+ * Durable dedup (TW-010): each job is claimed pending→sending, sent, then marked
+ * sent. A send whose worker crashed stays 'sending' and is later reconciled to
+ * 'uncertain' — never blindly resent (the UNIQUE dedup_key also blocks duplicates).
  */
-
 import { createClient } from "jsr:@supabase/supabase-js@2";
+import { templateForEvent, renderTemplate } from "../_shared/notification-map.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
-
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
-const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-
-// Server-owned notification templates. Clients cannot override these.
-const STORE_TEMPLATES: Record<string, { en_title: string; en_body: string; ar_title: string; ar_body: string }> = {
-  driver_found:       { en_title: "Driver Found",       en_body: "A driver accepted your delivery.",          ar_title: "تم العثور على مندوب", ar_body: "قبل مندوب طلبك." },
-  driver_arriving:    { en_title: "Driver On The Way",  en_body: "Driver is heading to your store.",          ar_title: "المندوب في الطريق",   ar_body: "المندوب في طريقه إلى متجرك." },
-  driver_arrived:     { en_title: "Driver Arrived",     en_body: "Driver has arrived at your store.",         ar_title: "وصل المندوب",         ar_body: "وصل المندوب إلى متجرك." },
-  order_picked_up:    { en_title: "Order Picked Up",    en_body: "Order is now on the way to customer.",      ar_title: "تم استلام الطلب",     ar_body: "الطلب في طريقه إلى العميل الآن." },
-  order_delivered:    { en_title: "Order Delivered",    en_body: "The order has been delivered.",             ar_title: "تم تسليم الطلب",     ar_body: "تم تسليم الطلب بنجاح." },
-  order_cancelled:    { en_title: "Order Cancelled",    en_body: "The delivery has been cancelled.",          ar_title: "تم إلغاء الطلب",     ar_body: "تم إلغاء الطلب." },
-};
-
-const DRIVER_TEMPLATES: Record<string, { en_title: string; en_body: string; ar_title: string; ar_body: string }> = {
-  new_request:        { en_title: "New Delivery Request", en_body: "You have a new delivery request.",       ar_title: "طلب توصيل جديد",     ar_body: "لديك طلب توصيل جديد." },
-  assigned:           { en_title: "Request Assigned",     en_body: "You have been assigned to an order.",    ar_title: "تم تعيينك للطلب",    ar_body: "تم تعيينك لطلب جديد." },
-  order_cancelled:    { en_title: "Order Cancelled",      en_body: "The delivery has been cancelled.",       ar_title: "تم إلغاء الطلب",     ar_body: "تم إلغاء الطلب." },
-  earnings_updated:   { en_title: "Earnings Updated",     en_body: "Your delivery earnings have been added.", ar_title: "تم تحديث الأرباح",  ar_body: "تمت إضافة أرباح توصيلتك." },
-};
-
-// Actor-event authorization matrix.
-// Defines which (actor_role, recipient, event) tuples are permitted for non-service-role callers.
-// service_role callers (internal backend) bypass this matrix — they may send any event.
-//
-// Actor roles: 'store' | 'driver'
-// Events not listed here for a given actor are forbidden — prevents Riders from faking
-// earnings_updated or Stores from sending Rider assignment events.
-const ALLOWED_ACTOR_EVENTS: Record<string, Array<{ recipient: string; event: string }>> = {
-  // Store callers may only notify the Driver about cancellations they initiate.
-  store: [
-    { recipient: "driver", event: "order_cancelled" },
-  ],
-  // Rider callers may notify the Store about lifecycle events they own.
-  driver: [
-    { recipient: "store", event: "driver_found" },
-    { recipient: "store", event: "driver_arriving" },
-    { recipient: "store", event: "driver_arrived" },
-    { recipient: "store", event: "order_picked_up" },
-    { recipient: "store", event: "order_delivered" },
-    { recipient: "store", event: "order_cancelled" },
-    { recipient: "driver", event: "order_cancelled" },  // self-cancel
-  ],
-};
+const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+const json = (b: unknown, s = 200) =>
+  new Response(JSON.stringify(b), { status: s, headers: { ...CORS, "Content-Type": "application/json" } });
 
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
+  const supabase = createClient(SUPABASE_URL, SERVICE_KEY);
 
-  const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
-
-  // Authorization
-  const authHeader = req.headers.get("Authorization") || "";
-  const token = authHeader.replace("Bearer ", "");
-  const isServiceRole = token === SUPABASE_SERVICE_ROLE_KEY;
-
+  const token = (req.headers.get("Authorization") || "").replace("Bearer ", "");
+  const isServiceRole = token === SERVICE_KEY;
   let callerId: string | null = null;
   if (!isServiceRole) {
     const { data: { user }, error } = await supabase.auth.getUser(token);
-    if (error || !user) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401, headers: { ...CORS, "Content-Type": "application/json" },
-      });
-    }
+    if (error || !user) return json({ error: "Unauthorized" }, 401);
     callerId = user.id;
   }
 
   try {
-    const { delivery_id, event, recipient } = await req.json() as {
-      delivery_id: string;
-      event: string;
-      // 'store' = notify the store user, 'driver' = notify the driver user
-      recipient: "store" | "driver";
-    };
+    const { delivery_id, job_id } = await req.json() as { delivery_id?: string; job_id?: string };
 
-    if (!delivery_id || !event || !recipient) {
-      return new Response(JSON.stringify({ error: "delivery_id, event, and recipient are required" }), {
-        status: 400, headers: { ...CORS, "Content-Type": "application/json" },
-      });
+    // Resolve the set of pending jobs to process.
+    let jobsQuery = supabase.from("notification_jobs")
+      .select("id, delivery_id, recipient_user_id, event_type, status")
+      .in("status", ["pending", "failed"]);
+    if (job_id) jobsQuery = jobsQuery.eq("id", job_id);
+    else if (delivery_id) jobsQuery = jobsQuery.eq("delivery_id", delivery_id);
+    else return json({ error: "delivery_id or job_id required" }, 400);
+
+    const { data: jobs } = await jobsQuery;
+    if (!jobs || jobs.length === 0) return json({ ok: true, processed: 0 });
+
+    // Non-service callers must be a participant of the delivery they trigger.
+    if (!isServiceRole) {
+      const deliveryIds = [...new Set(jobs.map((j) => j.delivery_id))];
+      const { data: dels } = await supabase.from("deliveries")
+        .select("id, store_user_id, driver_user_id").in("id", deliveryIds);
+      const allowed = new Set((dels ?? [])
+        .filter((d) => d.store_user_id === callerId || d.driver_user_id === callerId)
+        .map((d) => d.id));
+      if (!jobs.every((j) => allowed.has(j.delivery_id))) return json({ error: "Forbidden" }, 403);
     }
 
-    // Load delivery to derive recipient user_id and verify caller is a participant
-    const { data: delivery } = await supabase
-      .from("deliveries")
-      .select("id, store_user_id, driver_user_id, status")
-      .eq("id", delivery_id)
-      .maybeSingle();
+    let processed = 0;
+    for (const job of jobs) {
+      // Atomic claim — durable send record pending→sending (one worker wins).
+      const { data: claim } = await supabase.rpc("claim_notification_job", { p_job_id: job.id });
+      const c = claim as { claimed?: boolean; recipient_user_id?: string; template_key?: string;
+        language?: string; event_type?: string; delivery_id?: string } | null;
+      if (!c?.claimed) continue;
 
-    if (!delivery) {
-      return new Response(JSON.stringify({ error: "Delivery not found" }), {
-        status: 404, headers: { ...CORS, "Content-Type": "application/json" },
-      });
-    }
+      const tmpl = templateForEvent(c.event_type!);
+      if (!tmpl) { await supabase.rpc("mark_notification_job", { p_job_id: job.id, p_status: "failed" }); continue; }
+      const lang = (c.language === "en" ? "en" : "ar") as "ar" | "en";
+      const content = renderTemplate(tmpl, lang);
 
-    // Verify caller is a participant in this delivery (or service role)
-    if (!isServiceRole && callerId !== delivery.store_user_id && callerId !== delivery.driver_user_id) {
-      return new Response(JSON.stringify({ error: "Forbidden" }), {
-        status: 403, headers: { ...CORS, "Content-Type": "application/json" },
-      });
-    }
-
-    // Actor-event authorization matrix (non-service-role callers only).
-    // Determines what role the caller has in this delivery, then enforces which
-    // (recipient, event) pairs that role is allowed to trigger.
-    // service_role bypass: backend calls (complete_delivery_atomic, admin flows) send any event.
-    if (!isServiceRole && callerId) {
-      const actorRole = callerId === delivery.store_user_id ? "store"
-                      : callerId === delivery.driver_user_id ? "driver"
-                      : null;
-      if (!actorRole) {
-        return new Response(JSON.stringify({ error: "Forbidden" }), {
-          status: 403, headers: { ...CORS, "Content-Type": "application/json" },
+      try {
+        // In-app notification (server-derived content only — no OTP/phone/address/free text).
+        await supabase.from("notifications").insert({
+          user_id: c.recipient_user_id, title: content.title, body: content.body,
+          type: c.event_type, delivery_id: c.delivery_id,
         });
+
+        const pushRes = await supabase.functions.invoke("send-push", {
+          body: { user_id: c.recipient_user_id, title: content.title, body: content.body,
+            data: { type: c.event_type, delivery_id: c.delivery_id } },
+        });
+
+        if (pushRes.error) {
+          // Provider call returned a clear error before acceptance → failed (safe retry).
+          await supabase.rpc("mark_notification_job", { p_job_id: job.id, p_status: "failed" });
+        } else {
+          const ref = (pushRes.data as { message_id?: string })?.message_id ?? null;
+          await supabase.rpc("mark_notification_job", { p_job_id: job.id, p_status: "sent", p_provider_ref: ref });
+          processed++;
+        }
+      } catch (_e) {
+        // Outcome uncertain (threw after possibly contacting provider) → reconcile, do not resend.
+        await supabase.rpc("mark_notification_job", { p_job_id: job.id, p_status: "uncertain" });
       }
-      const allowed = ALLOWED_ACTOR_EVENTS[actorRole] ?? [];
-      const permitted = allowed.some((rule) => rule.recipient === recipient && rule.event === event);
-      if (!permitted) {
-        return new Response(JSON.stringify({
-          error: `Actor role '${actorRole}' is not permitted to send event '${event}' to '${recipient}'`,
-        }), { status: 403, headers: { ...CORS, "Content-Type": "application/json" } });
-      }
     }
 
-    // Derive recipient user ID from delivery row — not from caller
-    const recipientUserId = recipient === "store"
-      ? delivery.store_user_id
-      : delivery.driver_user_id;
-
-    if (!recipientUserId) {
-      return new Response(JSON.stringify({ ok: true, sent: false, reason: "no_recipient" }), {
-        headers: { ...CORS, "Content-Type": "application/json" },
-      });
-    }
-
-    // Look up template — server-owned, not caller-supplied
-    const templates = recipient === "store" ? STORE_TEMPLATES : DRIVER_TEMPLATES;
-    const tmpl = templates[event];
-    if (!tmpl) {
-      return new Response(JSON.stringify({ error: `Unknown event: ${event}` }), {
-        status: 400, headers: { ...CORS, "Content-Type": "application/json" },
-      });
-    }
-
-    // Write in-app notification
-    await supabase.from("notifications").insert({
-      user_id: recipientUserId,
-      title: tmpl.en_title,
-      body: tmpl.en_body,
-      type: event,
-      delivery_id,
-    });
-
-    // Send push via send-push (internal call uses service role)
-    const pushRes = await supabase.functions.invoke("send-push", {
-      body: {
-        user_id: recipientUserId,
-        title: tmpl.en_title,
-        body: tmpl.en_body,
-        data: { type: event, delivery_id },
-      },
-    });
-
-    return new Response(
-      JSON.stringify({ ok: true, sent: !pushRes.error }),
-      { headers: { ...CORS, "Content-Type": "application/json" } },
-    );
+    return json({ ok: true, processed });
   } catch (e) {
-    return new Response(JSON.stringify({ error: (e as Error).message }), {
-      status: 500, headers: { ...CORS, "Content-Type": "application/json" },
-    });
+    return json({ error: (e as Error).message }, 500);
   }
 });
