@@ -36,6 +36,7 @@ Deno.serve(async (req: Request) => {
     };
 
     if (!delivery_id || !mode) return json({ error: "delivery_id and mode required" }, 400);
+    if (mode !== "refund" && mode !== "credit") return json({ error: "mode must be 'refund' or 'credit'" }, 400);
 
     // Load delivery and authorize the caller
     const { data: delivery } = await supabase
@@ -125,9 +126,12 @@ Deno.serve(async (req: Request) => {
 
     if (mode === "credit") {
       // Credit is applied via the atomic DB function to avoid double-crediting.
-      const { error: creditError } = await supabase.rpc("increment_store_credit", {
-        p_user_id: claimed.user_id,
+      const idempotencyKey = `refund-credit-${claimed.id}`;
+      const { error: creditError } = await supabase.rpc("apply_store_credit_refund", {
+        p_delivery_id: delivery_id,
         p_amount: amountEgp,
+        p_idempotency_key: idempotencyKey,
+        p_notes: "Cancellation refund — store credit",
       });
       if (creditError) {
         // Roll back the processing claim so it can be retried

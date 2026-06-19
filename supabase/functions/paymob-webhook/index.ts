@@ -192,6 +192,25 @@ Deno.serve(async (req: Request) => {
       return new Response("OK", { status: 200 });
     }
 
+    // Amount + currency validation — block if webhook doesn't match stored intent
+    const webhookAmountCents = Number(obj.amount_cents ?? 0);
+    const webhookCurrency = String(obj.currency || "").toUpperCase();
+    const storedAmountCents = Number(intent.amount_cents ?? 0);
+    const storedCurrency = String(intent.currency || "EGP").toUpperCase();
+
+    if (
+      intent.intent_type === "delivery_payment" &&
+      (webhookAmountCents !== storedAmountCents || webhookCurrency !== storedCurrency)
+    ) {
+      console.error(
+        "Webhook amount/currency mismatch. Intent:", intent.id,
+        "expected:", storedAmountCents, storedCurrency,
+        "received:", webhookAmountCents, webhookCurrency,
+      );
+      // Return 200 to Paymob (don't retry), but do not process payment
+      return new Response("OK", { status: 200 });
+    }
+
     if (paymobNumericOrderId && intent.paymob_order_id !== paymobNumericOrderId) {
       await supabase
         .from("payment_intents")
