@@ -120,9 +120,9 @@ export default function DriverDashboard() {
       });
   }, [user, gateLoading]);
 
-  // Realtime listener for active delivery cancellation
+  // Realtime listener for active delivery status changes (cancellation, reassignment)
   useEffect(() => {
-    if (!activeDelivery) return;
+    if (!activeDelivery || !user) return;
     const channel = supabase
       .channel(`active-delivery-${activeDelivery.id}`)
       .on('postgres_changes', {
@@ -131,17 +131,32 @@ export default function DriverDashboard() {
       }, (payload: any) => {
         const updated = payload.new;
         if (updated.status === 'cancelled') {
+          // Order cancelled — reset driver to online in both local state and DB
           setActiveDelivery(null);
           setStoreProfile(null);
           setDriverStatus('online');
+          supabase.from('driver_profiles').update({
+            driver_status: 'online',
+            is_online: true,
+          }).eq('user_id', user.id);
           toast.error(t.cancellation?.storeCancelledBody || 'The store cancelled the order.');
+        } else if (updated.driver_user_id !== user.id) {
+          // Delivery was reassigned to another driver — treat as unassignment
+          setActiveDelivery(null);
+          setStoreProfile(null);
+          setDriverStatus('online');
+          supabase.from('driver_profiles').update({
+            driver_status: 'online',
+            is_online: true,
+          }).eq('user_id', user.id);
+          toast(lang === 'ar' ? 'تمت إعادة تعيين الطلب' : 'Order was reassigned.');
         } else {
           setActiveDelivery(updated);
         }
       })
       .subscribe();
     return () => { supabase.removeChannel(channel); };
-  }, [activeDelivery?.id]);
+  }, [activeDelivery?.id, user?.id]);
 
   // Realtime delivery requests
   useEffect(() => {
