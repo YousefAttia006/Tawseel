@@ -5,11 +5,12 @@ import { supabase } from '@/integrations/supabase/client';
 import { BottomNav, driverNavItems } from '@/components/BottomNav';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Wallet, ArrowUpCircle, ArrowDownCircle, CreditCard, AlertCircle, CheckCircle2, Clock, MessageCircle } from 'lucide-react';
+import { Wallet, ArrowUpCircle, ArrowDownCircle, CreditCard, AlertCircle, CheckCircle2, Clock, MessageCircle, Send } from 'lucide-react';
+import { Textarea } from '@/components/ui/textarea';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 
-const WHATSAPP_SUPPORT = 'https://wa.me/201000000000';
+const WHATSAPP_SUPPORT = 'https://wa.me/201055330021';
 
 const REVIEW_REASON_LABEL: Record<string, { en: string; ar: string }> = {
   late_pickup:          { en: 'Late pickup',            ar: 'تأخر الاستلام' },
@@ -45,6 +46,9 @@ export default function DriverWallet() {
   const [topUpAmount, setTopUpAmount] = useState('200');
   const [topUpMethod, setTopUpMethod] = useState<'instapay' | 'vodafone_cash'>('instapay');
   const [loading, setLoading] = useState(false);
+  const [appealNotes, setAppealNotes] = useState<Record<string, string>>({});
+  const [appealSubmitting, setAppealSubmitting] = useState<string | null>(null);
+  const [appealSent, setAppealSent] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     if (!user) return;
@@ -57,6 +61,28 @@ export default function DriverWallet() {
       .order('created_at', { ascending: false }).limit(20)
       .then(({ data }) => { if (data) setEarningsReviews(data); });
   }, [user?.id]);
+
+  const submitAppeal = async (reviewId: string) => {
+    const note = (appealNotes[reviewId] || '').trim();
+    if (!note) { toast.error(lang === 'ar' ? 'يرجى كتابة سبب التظلم' : 'Please describe your appeal'); return; }
+    setAppealSubmitting(reviewId);
+    const { data, error } = await supabase.rpc('submit_earnings_appeal', { p_review_id: reviewId, p_note: note });
+    setAppealSubmitting(null);
+    if (error || data !== 'ok') {
+      const msgs: Record<string, string> = {
+        not_found: lang === 'ar' ? 'المراجعة غير موجودة' : 'Review not found',
+        unauthorized: lang === 'ar' ? 'غير مصرح' : 'Unauthorized',
+        already_resolved: lang === 'ar' ? 'تم البت في المراجعة بالفعل' : 'Review already resolved',
+        appeal_already_reviewed: lang === 'ar' ? 'تمت مراجعة تظلمك بالفعل' : 'Appeal already reviewed',
+        note_required: lang === 'ar' ? 'يرجى كتابة سبب التظلم' : 'Note required',
+      };
+      toast.error(msgs[data as string] || (error?.message ?? (lang === 'ar' ? 'خطأ' : 'Error')));
+      return;
+    }
+    setAppealSent(prev => new Set([...prev, reviewId]));
+    setEarningsReviews(prev => prev.map(r => r.id === reviewId ? { ...r, review_status: 'appealed', appeal_status: 'requested' } : r));
+    toast.success(lang === 'ar' ? 'تم إرسال التظلم وسيتم مراجعته' : 'Appeal submitted — we will review it');
+  };
 
   const requestTopUp = async () => {
     if (!user) return;
@@ -219,15 +245,46 @@ export default function DriverWallet() {
                   {review.resolution_notes && (
                     <p className="text-xs text-muted-foreground italic">"{review.resolution_notes}"</p>
                   )}
+                  {isPending && !appealSent.has(review.id) && review.appeal_status !== 'requested' && review.appeal_status !== 'reviewed' && (
+                    <div className="space-y-2 pt-1 border-t border-border">
+                      <p className="text-xs font-semibold">
+                        {lang === 'ar' ? 'تقديم تظلّم' : 'Submit an appeal'}
+                      </p>
+                      <Textarea
+                        rows={2}
+                        placeholder={lang === 'ar' ? 'اكتب سبب تظلمك...' : 'Describe your appeal…'}
+                        value={appealNotes[review.id] || ''}
+                        onChange={e => setAppealNotes(prev => ({ ...prev, [review.id]: e.target.value }))}
+                        className="text-xs resize-none"
+                      />
+                      <Button
+                        size="sm"
+                        disabled={appealSubmitting === review.id}
+                        onClick={() => submitAppeal(review.id)}
+                        className="w-full h-9 rounded-lg font-bold gap-1.5"
+                      >
+                        <Send className="w-3 h-3" />
+                        {appealSubmitting === review.id
+                          ? (lang === 'ar' ? 'جارٍ الإرسال...' : 'Sending…')
+                          : (lang === 'ar' ? 'إرسال التظلم' : 'Send appeal')}
+                      </Button>
+                    </div>
+                  )}
+                  {(appealSent.has(review.id) || review.appeal_status === 'requested') && (
+                    <p className="text-xs text-primary font-semibold flex items-center gap-1.5 pt-1">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {lang === 'ar' ? 'تم إرسال التظلم — سيتم مراجعته' : 'Appeal submitted — under review'}
+                    </p>
+                  )}
                   {isPending && (
                     <a
                       href={WHATSAPP_SUPPORT}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="flex items-center gap-2 text-xs font-semibold text-accent mt-1"
+                      className="flex items-center gap-2 text-xs text-muted-foreground mt-0.5"
                     >
-                      <MessageCircle className="w-3.5 h-3.5" />
-                      {lang === 'ar' ? 'تواصل لتقديم تظلّم' : 'Contact support to appeal'}
+                      <MessageCircle className="w-3 h-3" />
+                      {lang === 'ar' ? 'دعم إضافي عبر واتساب' : 'Additional support via WhatsApp'}
                     </a>
                   )}
                 </div>
