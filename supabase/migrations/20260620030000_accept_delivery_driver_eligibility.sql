@@ -1,0 +1,5 @@
+-- Harden accept_delivery_atomic with driver eligibility checks — 2026-06-20
+-- Added guards: approval_status = 'approved', is_online = true
+-- Also atomically sets driver_status = 'on_delivery' upon successful acceptance
+-- Previously: only checked has_role('driver') and one-active-order count
+-- See full SQL in Supabase migrations list (applied remotely).
