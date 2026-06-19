@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useLanguage } from '@/i18n/LanguageContext';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
+import { riderEarning } from '@/lib/financial';
 
 import { BottomNav, driverNavItems } from '@/components/BottomNav';
 import { GoogleMapView } from '@/components/GoogleMap';
@@ -628,7 +629,7 @@ export default function DriverDashboard() {
                         {lang === 'ar' ? 'ربحك' : 'Your Profit'}
                       </p>
                       <p className="text-2xl font-black text-primary leading-none">
-                        {Math.max(0, (req.payout_amount || 0) - 5)}
+                        {riderEarning(req)}
                       </p>
                       <p className="text-xs text-primary font-semibold">{t.common.egp}</p>
                     </div>
@@ -724,7 +725,7 @@ export default function DriverDashboard() {
                     {lang === 'ar' ? 'ربحك' : 'Your Profit'}
                   </p>
                   <p className="text-xl font-black text-primary leading-none">
-                    {Math.max(0, (activeDelivery.payout_amount || 0) - 5)}
+                    {riderEarning(activeDelivery)}
                   </p>
                   <p className="text-xs text-primary font-semibold">{t.common.egp}</p>
                 </div>

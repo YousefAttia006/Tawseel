@@ -4,12 +4,7 @@ import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
 import { BottomNav, driverNavItems } from '@/components/BottomNav';
 import { Wallet, Package, Calendar, ArrowUpCircle } from 'lucide-react';
-
-// Canonical platform fee (EGP) included INSIDE the store total.
-// Rider earning = store total (payout_amount) − platform fee. Never the full store total.
-const PLATFORM_FEE_EGP = 5;
-const riderEarning = (d: { payout_amount?: number | null }) =>
-  Math.max(0, (d.payout_amount || 0) - PLATFORM_FEE_EGP);
+import { riderEarning } from '@/lib/financial';
 
 export default function DriverPayments() {
   const { t } = useLanguage();
