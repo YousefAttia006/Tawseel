@@ -1,3 +1,8 @@
+// ⚠️ DEPRECATED — DO NOT WIRE TO ACTIVE UI.
+// Superseded by `checkout-delivery`, the single trusted Store checkout path
+// (no/full/partial store credit + idempotent attempts). This function has no
+// active caller and is retained only for reference/rollback. New work must use
+// checkout-delivery (supabase/functions/checkout-delivery/index.ts).
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
