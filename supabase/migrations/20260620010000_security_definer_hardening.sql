@@ -1,0 +1,12 @@
+-- Security DEFINER hardening — applied 2026-06-20
+-- Fixes:
+--   1. admin_adjust_store_credit: add admin role check; ignore caller-supplied p_admin_id
+--   2. apply_store_credit_refund: revoke anon/authenticated (service_role only)
+--   3. deduct_store_credit_for_card_charge: revoke anon/authenticated (service_role only)
+--   4. spend_store_credit_and_activate_delivery: add auth.uid()==p_store_user_id guard
+--   5. append_delivery_event: require auth; verify caller is delivery participant
+--   6. check_rate_limit: add missing SET search_path = public
+--   7. cleanup_rate_limit_log: add search_path; restrict to service_role
+--   8. verify_pickup_otp: add GET DIAGNOSTICS affected-row check (prevent zero-row ok)
+--   9. Trigger functions: revoke PUBLIC execute (not required by trigger mechanism)
+-- See full SQL in Supabase migrations list (applied remotely).
