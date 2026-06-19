@@ -60,6 +60,16 @@ export const LIFECYCLE_TEMPLATES: Record<string, NotificationTemplate> = {
     en: { title: 'Earnings Released', body: 'Your delivery earnings have been added.' },
     ar: { title: 'تم إصدار الأرباح', body: 'تمت إضافة أرباح توصيلتك.' },
   },
+  earnings_appeal_submitted: {
+    recipient: 'driver', templateKey: 'appeal_submitted',
+    en: { title: 'Appeal Received', body: 'Your earnings appeal has been received and will be reviewed.' },
+    ar: { title: 'تم استلام التظلم', body: 'تم استلام تظلّمك وسيتم مراجعته.' },
+  },
+  earnings_appeal_resolved: {
+    recipient: 'driver', templateKey: 'appeal_resolved',
+    en: { title: 'Appeal Reviewed', body: 'Your earnings appeal has been reviewed. Check your wallet.' },
+    ar: { title: 'تمت مراجعة التظلم', body: 'تمت مراجعة تظلّمك. راجع محفظتك.' },
+  },
 };
 
 export function templateForEvent(eventType: string): NotificationTemplate | null {
