@@ -73,6 +73,12 @@ export default function CreateDelivery() {
   const [loading, setLoading] = useState(false);
   const [pickerOpen, setPickerOpen] = useState<'pickup' | 'dropoff' | null>(null);
 
+  // Store credit: the Store may only choose WHETHER to apply it; the server decides amounts.
+  const [availableCredit, setAvailableCredit] = useState(0);
+  const [useCredit, setUseCredit] = useState(false);
+  // One idempotency key per checkout attempt; regenerated after a successful checkout.
+  const idempotencyKeyRef = useRef<string>(crypto.randomUUID());
+
   const setPickup = (v: LocationData) => { setPickupState(v); saveDraft({ pickup: v }); };
   const setDropoff = (v: LocationData, text?: string) => {
     setDropoffState(v);
@@ -84,13 +90,13 @@ export default function CreateDelivery() {
   const setCashAmount = (v: string) => { setCashAmountState(v); saveDraft({ cashAmount: v }); };
   const setCustomerPhone = (v: string) => { setCustomerPhoneState(v); saveDraft({ customerPhone: v }); };
 
-  // Auto-fill pickup from store profile
+  // Auto-fill pickup from store profile + load available store credit
   useEffect(() => {
     if (!user) return;
-    if (draft?.pickup?.address) return;
-    supabase.from('store_profiles').select('address, lat, lng').eq('user_id', user.id).maybeSingle()
+    supabase.from('store_profiles').select('address, lat, lng, store_credit').eq('user_id', user.id).maybeSingle()
       .then(({ data }) => {
-        if (data?.address) {
+        if (data?.store_credit != null) setAvailableCredit(Number(data.store_credit));
+        if (data?.address && !draft?.pickup?.address) {
           setPickup({ address: data.address, lat: data.lat, lng: data.lng });
         }
       });
@@ -162,54 +168,40 @@ export default function CreateDelivery() {
       }
 
       const quoteId = quote.quote_id;
-      const quotedAmount = quote.store_total_amount;
 
-      // STEP 2 — Create the delivery row NOW, before opening the payment sheet.
-      // Network is healthy here. After the native payment VC closes, iOS suspends
-      // WKWebView's URLSession so any fetch() throws "TypeError: Load failed".
-      // quote_id binds the delivery to the immutable pricing snapshot.
-      // The DB trigger validates and consumes the quote, sets payout_amount from snapshot.
-      const { data: newDelivery, error: deliveryError } = await supabase.from('deliveries').insert({
-        store_user_id: user.id,
-        pickup_address: pickup.address,
-        pickup_lat: pickup.lat,
-        pickup_lng: pickup.lng,
-        dropoff_address: dropoff.address,
-        dropoff_lat: dropoff.lat,
-        dropoff_lng: dropoff.lng,
-        notes: [
-          customerPhone ? `Phone: ${customerPhone}` : null,
-          dropoffText ? `Dropoff: ${dropoffText}` : null,
-          notes || null,
-        ].filter(Boolean).join(' | ') || null,
-        customer_phone: customerPhone || null,
-        vehicle_type: 'motorcycle' as const,
-        cash_amount: isCash && cashAmount ? parseFloat(cashAmount) : 0,
-        status: 'pending',
-        dispatch_mode: 'standard',
-        payout_amount: quotedAmount,  // overwritten by trigger from quote snapshot
-        payment_status: 'unpaid',
-        quote_id: quoteId,
-      }).select('id').single();
-
-      if (deliveryError || !newDelivery) throw deliveryError ?? new Error('Failed to create delivery');
-      deliveryId = newDelivery.id;
-
-      // STEP 3 — Create payment intent linked to the delivery.
-      // Amount comes from the trusted quote, not from client calculation.
-      const { data, error } = await supabase.functions.invoke('create-paymob-intent', {
+      // STEP 2 — Single trusted checkout service.
+      // The server creates the delivery from the quote, decides the credit branch
+      // (no/full/partial), deducts credit once, and creates the Paymob intention for
+      // the trusted card remainder. The client only passes whether to apply credit.
+      const { data, error } = await supabase.functions.invoke('checkout-delivery', {
         body: {
-          intent_type: 'delivery_payment',
-          amount_egp: quotedAmount,
-          delivery_id: deliveryId,
-          return_to: `/store/track/${deliveryId}`,
+          quote_id: quoteId,
+          idempotency_key: idempotencyKeyRef.current,
+          use_credit: useCredit,
           native: Capacitor.isNativePlatform(),
+          pickup_address: pickup.address, pickup_lat: pickup.lat, pickup_lng: pickup.lng,
+          dropoff_address: dropoff.address, dropoff_lat: dropoff.lat, dropoff_lng: dropoff.lng,
+          customer_phone: customerPhone || null,
+          dropoff_text: dropoffText || null,
+          notes: notes || null,
+          cash_amount: isCash && cashAmount ? parseFloat(cashAmount) : 0,
+          return_to: undefined,
         },
       });
-      if (error || !data?.checkout_url) {
-        throw new Error(data?.error || (error instanceof Error ? error.message : 'Failed to start payment'));
+      if (error || data?.error || !data?.success) {
+        throw new Error(data?.error || (error instanceof Error ? error.message : 'Failed to start checkout'));
+      }
+      deliveryId = data.delivery_id as string;
+
+      // Full store credit — delivery already activated server-side, no Paymob.
+      if (data.method === 'store_credit') {
+        idempotencyKeyRef.current = crypto.randomUUID();
+        clearDraft();
+        navigate(`/store/track/${deliveryId}`);
+        return;
       }
 
+      // Card or credit+card — proceed with Paymob using the trusted card amount.
       if (Capacitor.getPlatform() === 'ios') {
         // STEP 3 (iOS only) — Open the Paymob native SDK sheet.
         // The webhook (paymob-webhook) sets delivery status → finding_driver when payment
@@ -222,8 +214,13 @@ export default function CreateDelivery() {
             showSaveCard: false,
           });
           if (result?.status === 'rejected') {
-            // Payment explicitly declined — delete the pending delivery and stop
-            supabase.from('deliveries').delete().eq('id', deliveryId).then(() => {});
+            // Payment explicitly declined.
+            // Only delete the pending delivery when NO store credit was applied; if
+            // credit was deducted (credit+card), leave it pending so the store can
+            // cancel via Track and have the credit refunded — never orphan the credit.
+            if (Number(data.credit_applied || 0) <= 0) {
+              supabase.from('deliveries').delete().eq('id', deliveryId).then(() => {});
+            }
             toast.error(result.errorMessage || 'Payment was declined. Please try again.');
             return;
           }
@@ -234,6 +231,7 @@ export default function CreateDelivery() {
 
         // STEP 4 — Navigate immediately; no network calls needed.
         // TrackDelivery listens via realtime — status updates automatically when webhook fires.
+        idempotencyKeyRef.current = crypto.randomUUID();
         clearDraft();
         navigate(`/store/track/${deliveryId}`);
       } else {
@@ -351,7 +349,7 @@ export default function CreateDelivery() {
         <PaymobCheckoutModal
           checkoutUrl={paymentCheckout.checkoutUrl}
           intentId={paymentCheckout.intentId}
-          onSuccess={() => { setPaymentCheckout(null); clearDraft(); navigate(`/store/track/${paymentCheckout.deliveryId}`); }}
+          onSuccess={() => { idempotencyKeyRef.current = crypto.randomUUID(); setPaymentCheckout(null); clearDraft(); navigate(`/store/track/${paymentCheckout.deliveryId}`); }}
           onError={(msg) => { setPaymentCheckout(null); toast.error(msg); }}
           onClose={() => setPaymentCheckout(null)}
         />
@@ -483,6 +481,59 @@ export default function CreateDelivery() {
             <p className="text-xs text-destructive px-1">Required</p>
           )}
         </div>
+
+        {/* Store credit — Store chooses only whether to apply; server decides amounts */}
+        {availableCredit > 0 && price.finalPrice != null && (
+          <div className="space-y-3 rounded-2xl border border-border p-4 bg-card">
+            <button
+              type="button"
+              onClick={() => setUseCredit(v => !v)}
+              className="flex items-center justify-between w-full"
+            >
+              <span className="text-sm font-semibold">
+                {lang === 'ar' ? 'استخدم رصيد المتجر' : 'Use store credit'}
+              </span>
+              <span className={cn(
+                'w-11 h-6 rounded-full transition-colors relative',
+                useCredit ? 'bg-primary' : 'bg-muted'
+              )}>
+                <span className={cn(
+                  'absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all',
+                  useCredit ? 'left-[22px]' : 'left-0.5'
+                )} />
+              </span>
+            </button>
+            {(() => {
+              const total = price.finalPrice || 0;
+              const credit = useCredit ? Math.min(availableCredit, total) : 0;
+              const card = Math.max(0, total - credit);
+              const Row = ({ ar, en, val }: { ar: string; en: string; val: number }) => (
+                <div className="flex items-center justify-between text-sm">
+                  <span className="text-muted-foreground">{lang === 'ar' ? ar : en}</span>
+                  <span className="font-semibold">{val.toFixed(2)} {t.common.egp}</span>
+                </div>
+              );
+              return (
+                <div className="space-y-1.5 pt-1 border-t border-border">
+                  <Row ar="إجمالي المتجر" en="Store total" val={total} />
+                  <Row ar="الرصيد المتاح" en="Available credit" val={availableCredit} />
+                  <Row ar="المطبّق من الرصيد" en="Credit applied" val={credit} />
+                  <Row ar="المتبقي على البطاقة" en="Remaining on card" val={card} />
+                  <div className="flex items-center justify-between text-xs pt-1">
+                    <span className="text-muted-foreground">{lang === 'ar' ? 'طريقة الدفع' : 'Payment method'}</span>
+                    <span className="font-bold text-primary">
+                      {card <= 0
+                        ? (lang === 'ar' ? 'رصيد المتجر' : 'Store credit')
+                        : credit > 0
+                          ? (lang === 'ar' ? 'رصيد + بطاقة' : 'Credit + card')
+                          : (lang === 'ar' ? 'بطاقة' : 'Card')}
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        )}
 
         <motion.div whileTap={{ scale: 0.98 }}>
           <Button
