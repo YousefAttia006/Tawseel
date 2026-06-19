@@ -147,13 +147,15 @@ export default function DriverDashboard() {
   useEffect(() => {
     if (driverStatus !== 'online' || !user || !driverProfile) return;
     const fetchPending = async () => {
-      const { data } = await supabase.from('deliveries')
-        .select('*')
-        .eq('status', 'finding_driver')
-        .eq('vehicle_type', driverProfile.vehicle_type)
-        .is('driver_user_id', null)
-        .limit(5);
-      if (data) setPendingRequests(data);
+      // Use server-side safe offer function: excludes customer_phone,
+      // exact dropoff coordinates, and private notes before acceptance.
+      const { data } = await supabase.rpc('get_delivery_offers');
+      if (data) {
+        const filtered = (data as any[]).filter(
+          (d) => d.vehicle_type === driverProfile.vehicle_type
+        );
+        setPendingRequests(filtered);
+      }
     };
     fetchPending();
     const channel = supabase
@@ -559,9 +561,9 @@ export default function DriverDashboard() {
                       <div className="w-3 h-3 rounded-full bg-destructive shrink-0 mt-1" />
                       <div>
                         <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-0.5">
-                          {lang === 'ar' ? 'التوصيل' : 'Dropoff'}
+                          {lang === 'ar' ? 'منطقة التوصيل' : 'Dropoff Area'}
                         </p>
-                        <p className="text-sm font-semibold leading-snug">{req.dropoff_address}</p>
+                        <p className="text-sm font-semibold leading-snug">{(req as any).dropoff_area || '—'}</p>
                       </div>
                     </div>
                   </div>

@@ -1,0 +1,7 @@
+-- Remote stub: applied via Supabase MCP at 20260619040000.
+-- get_delivery_offers() SECURITY DEFINER:
+--   Returns finding_driver deliveries for authenticated drivers.
+--   Excludes: customer_phone, dropoff_lat, dropoff_lng, private notes.
+--   dropoff_address masked to first address segment (general area only).
+--   Full customer details available only to the assigned driver via the
+--   deliveries table after pickup OTP verification (status = picked_up).
