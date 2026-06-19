@@ -44,7 +44,7 @@ Deno.serve(async (req: Request) => {
       // Verify delivery exists, belongs to this store, and is in the correct state.
       const { data: delivery, error: deliveryErr } = await supabase
         .from("deliveries")
-        .select("id, store_user_id, status, payment_status, payout_amount, commission_amount")
+        .select("id, store_user_id, status, payment_status, payout_amount")
         .eq("id", delivery_id)
         .maybeSingle();
 
@@ -66,7 +66,10 @@ Deno.serve(async (req: Request) => {
       }
 
       // Amount derived from trusted DB columns, not from client.
-      const deliveryPrice = Number(delivery.payout_amount ?? 0) + Number(delivery.commission_amount ?? 0);
+      // Canonical: payout_amount = store_total_amount (Admin range price, set by quote trigger).
+      // The 5 EGP platform fee is already INSIDE store_total — do NOT add it on top.
+      // commission_amount is the Rider's internal fee — never charged to the store.
+      const deliveryPrice = Number(delivery.payout_amount ?? 0);
       if (deliveryPrice <= 0) {
         return new Response(JSON.stringify({ error: "Delivery has no charge amount set" }), {
           status: 400, headers: CORS,
