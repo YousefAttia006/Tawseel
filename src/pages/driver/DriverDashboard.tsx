@@ -4,6 +4,8 @@ import { useLanguage } from '@/i18n/LanguageContext';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
 import { riderEarning } from '@/lib/financial';
+import { arrivalMessage } from '@/lib/geofence';
+import { recordRiderLocation, arrivePickup, arriveDestination, completeDelivery } from '@/lib/riderArrival';
 
 import { BottomNav, driverNavItems } from '@/components/BottomNav';
 import { GoogleMapView } from '@/components/GoogleMap';
@@ -373,34 +375,96 @@ export default function DriverDashboard() {
     });
   }
 
+  /**
+   * Acquire a device GPS fix and push it to the backend via record_rider_location.
+   * The server timestamps and stores it; the arrival RPCs then read this server
+   * record. Returns false (with a toast) on GPS failure or backend rejection.
+   * This is the authenticated location-submission step — it does NOT authorize
+   * the transition; the arrival RPC does.
+   */
+  const acquireAndRecordLocation = async (deliveryId: string): Promise<boolean> => {
+    if (!navigator.geolocation) {
+      toast.error(lang === 'ar' ? 'لا يمكن الوصول إلى GPS — فعّل الموقع' : 'GPS unavailable — enable location');
+      return false;
+    }
+    const pos = await new Promise<GeolocationPosition | null>((resolve) => {
+      navigator.geolocation.getCurrentPosition(
+        (p) => resolve(p),
+        () => resolve(null),
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 3000 },
+      );
+    });
+    if (!pos) {
+      toast.error(lang === 'ar' ? 'تعذّر تحديد موقعك — فعّل الموقع وحاول مجدداً' : 'Could not get your location — enable GPS and retry');
+      return false;
+    }
+    const { data: res, error } = await recordRiderLocation(supabase, {
+      lat: pos.coords.latitude,
+      lng: pos.coords.longitude,
+      accuracy: pos.coords.accuracy ?? null,
+      deliveryId,
+    });
+    if (error || res?.ok === false) {
+      toast.error(arrivalMessage(res?.error || 'no_location', lang === 'ar' ? 'ar' : 'en'));
+      return false;
+    }
+    return true;
+  };
+
+  // Backend-authoritative transitions. The client records its location, then calls
+  // the secured RPC, which re-validates proximity from the server-recorded fix and
+  // performs the state change. The client never writes arriving_pickup/en_route/
+  // delivered directly (RLS now blocks those writes).
   const updateDeliveryStatus = async (newStatus: string) => {
     if (!activeDelivery || !user || !driverProfile) return;
+    const deliveryId = activeDelivery.id;
 
-    // Geofence check for store arrival (client-side early feedback only — backend is authoritative)
-    if (newStatus === 'arriving_pickup' && activeDelivery.pickup_lat && activeDelivery.pickup_lng) {
+    // ── Pickup arrival ────────────────────────────────────────────────────────
+    if (newStatus === 'arriving_pickup') {
       setGeofenceChecking(true);
-      const geo = await checkGeofenceArrival(activeDelivery.pickup_lat, activeDelivery.pickup_lng, 'store');
+      // Client geofence as early visual feedback only (does not authorize).
+      if (activeDelivery.pickup_lat && activeDelivery.pickup_lng) {
+        await checkGeofenceArrival(activeDelivery.pickup_lat, activeDelivery.pickup_lng, 'store');
+      }
+      if (!(await acquireAndRecordLocation(deliveryId))) { setGeofenceChecking(false); return; }
+      const { data: res, error } = await arrivePickup(supabase, deliveryId);
       setGeofenceChecking(false);
-      if (!geo.ok) return;
+      if (error || res?.ok === false) {
+        toast.error(arrivalMessage(res?.reason || 'no_location', lang === 'ar' ? 'ar' : 'en'));
+        return;
+      }
+      playOrderNotification();
+      setActiveDelivery((prev: any) => prev ? { ...prev, status: 'arriving_pickup' } : prev);
+      await sendOrderStatusNotification({ ...activeDelivery, status: 'arriving_pickup' }, 'arriving_pickup', t.cancellation);
+      return;
     }
 
-    // Geofence check for drop-off arrival (client-side early feedback only)
-    if (newStatus === 'delivered' && activeDelivery.dropoff_lat && activeDelivery.dropoff_lng) {
+    // ── Destination arrival (picked_up → en_route) ─────────────────────────────
+    if (newStatus === 'en_route') {
       setGeofenceChecking(true);
-      const geo = await checkGeofenceArrival(activeDelivery.dropoff_lat, activeDelivery.dropoff_lng, 'dropoff');
+      if (activeDelivery.dropoff_lat && activeDelivery.dropoff_lng) {
+        await checkGeofenceArrival(activeDelivery.dropoff_lat, activeDelivery.dropoff_lng, 'dropoff');
+      }
+      if (!(await acquireAndRecordLocation(deliveryId))) { setGeofenceChecking(false); return; }
+      const { data: res, error } = await arriveDestination(supabase, deliveryId);
       setGeofenceChecking(false);
-      if (!geo.ok) return;
+      if (error || res?.ok === false) {
+        toast.error(arrivalMessage(res?.reason || 'no_location', lang === 'ar' ? 'ar' : 'en'));
+        return;
+      }
+      setActiveDelivery((prev: any) => prev ? { ...prev, status: 'en_route' } : prev);
+      await sendOrderStatusNotification({ ...activeDelivery, status: 'en_route' }, 'en_route', t.cancellation);
+      return;
     }
 
-    // Delivery completion — always uses the backend RPC.
-    // The RPC handles all financial ledger entries, Rider state reset, and delivery marking.
-    // The client must NOT calculate commission, balance, or write any financial rows.
+    // ── Completion (en_route → delivered) ──────────────────────────────────────
+    // Gated by the backend: en_route is only reachable via the geofence-validated
+    // rider_arrive_destination RPC. We also record a final location fix for evidence.
     if (newStatus === 'delivered') {
-      const { data: completeResult, error: completeError } = await supabase.rpc(
-        'complete_delivery_atomic',
-        { p_delivery_id: activeDelivery.id }
-      );
-      const result = completeResult as { ok?: boolean; error_code?: string; error_ar?: string } | null;
+      setGeofenceChecking(true);
+      await acquireAndRecordLocation(deliveryId); // best-effort evidence; completion guard is en_route
+      const { data: result, error: completeError } = await completeDelivery(supabase, deliveryId);
+      setGeofenceChecking(false);
       if (completeError || result?.ok === false) {
         const msg = (lang === 'ar' ? result?.error_ar : null)
           || (lang === 'ar' ? 'تعذّر إكمال الطلب' : 'Could not complete delivery. Please try again.');
@@ -422,55 +486,9 @@ export default function DriverDashboard() {
       setStoreProfile(null);
       setDriverStatus('online');
       toast.success(t.delivery.delivered);
-
-      // Notify store of completion (notification only — no financial side-effects)
       await sendOrderStatusNotification(activeDelivery, newStatus, t.cancellation);
       return;
     }
-
-    // Non-completion status transitions
-    const updates: any = { status: newStatus };
-    if (newStatus === 'arriving_pickup') updates.arrived_pickup_at = new Date().toISOString();
-
-    // Optimistic update — apply immediately so UI doesn't lag
-    setActiveDelivery((prev: any) => ({ ...prev, ...updates }));
-
-    const { error: updateError, count } = await supabase
-      .from('deliveries')
-      .update(updates, { count: 'exact' })
-      .eq('id', activeDelivery.id)
-      .eq('driver_user_id', user.id);
-
-    if (updateError || count === 0) {
-      // Revert optimistic update — delivery was modified or cancelled
-      setActiveDelivery((prev: any) => ({ ...prev, status: activeDelivery.status }));
-      toast.error(lang === 'ar' ? 'تعذّر تحديث حالة الطلب' : 'Could not update delivery status. It may have been cancelled.');
-      return;
-    }
-
-    // Play sound when driver arrives at pickup
-    if (newStatus === 'arriving_pickup') {
-      playOrderNotification();
-    }
-
-    // Record status history
-    await supabase.from('order_status_history').insert({
-      delivery_id: activeDelivery.id,
-      status: newStatus,
-      changed_by: user.id,
-    });
-
-    // Append immutable event
-    await supabase.rpc('append_delivery_event', {
-      p_delivery_id: activeDelivery.id,
-      p_event_type: newStatus,
-      p_payload: {},
-    });
-
-    // Send notification
-    await sendOrderStatusNotification(activeDelivery, newStatus, t.cancellation);
-
-    setActiveDelivery((prev) => prev ? { ...prev, ...updates } : prev);
   };
 
   const statusActions: Record<string, { label: string; next: string }> = {
