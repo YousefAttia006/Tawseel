@@ -204,6 +204,40 @@ export default function TrackDelivery() {
   const [cancelMode, setCancelMode] = useState<'refund' | 'credit' | null>(null);
   const [pickupOtp, setPickupOtp] = useState<string | null>(null);
   const [storeResponseSent, setStoreResponseSent] = useState(false);
+  const [responseCountdown, setResponseCountdown] = useState<number | null>(null);
+
+  // 2-minute Store response window — starts when driver marks arriving_pickup.
+  // Auto-defaults to 'arrived' if no response. Window is server-authoritative
+  // (pickup_grace_deadline column) but the countdown here is for user guidance.
+  useEffect(() => {
+    if (!delivery || !user) return;
+    if (delivery.status !== 'arriving_pickup' || delivery.store_response || storeResponseSent) {
+      setResponseCountdown(null);
+      return;
+    }
+    const WINDOW_S = 120; // 2 minutes
+    const startedAt = delivery.arrived_pickup_at
+      ? Math.floor((Date.now() - new Date(delivery.arrived_pickup_at).getTime()) / 1000)
+      : 0;
+    const remaining = Math.max(0, WINDOW_S - startedAt);
+    setResponseCountdown(remaining);
+    if (remaining === 0) {
+      recordStoreResponse('arrived');
+      return;
+    }
+    const tick = setInterval(() => {
+      setResponseCountdown(prev => {
+        if (prev === null || prev <= 1) {
+          clearInterval(tick);
+          recordStoreResponse('arrived');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(tick);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [delivery?.status, delivery?.store_response, storeResponseSent, delivery?.arrived_pickup_at]);
 
   // Fetch OTP when driver arrives at pickup
   useEffect(() => {
@@ -689,9 +723,18 @@ export default function TrackDelivery() {
             </div>
             {!storeResponseSent && !delivery.store_response && (
               <div className="bg-card border border-border rounded-2xl p-4 space-y-3">
-                <p className="text-sm font-semibold text-center">
-                  {lang === 'ar' ? 'هل وصل السائق؟' : 'Did the Rider arrive?'}
-                </p>
+                <div className="text-center space-y-0.5">
+                  <p className="text-sm font-semibold">
+                    {lang === 'ar' ? 'هل وصل السائق؟' : 'Did the Rider arrive?'}
+                  </p>
+                  {responseCountdown !== null && responseCountdown > 0 && (
+                    <p className="text-xs text-muted-foreground">
+                      {lang === 'ar'
+                        ? `سيُسجَّل "وصل" تلقائياً خلال ${Math.floor(responseCountdown / 60)}:${String(responseCountdown % 60).padStart(2, '0')}`
+                        : `Auto-confirms "arrived" in ${Math.floor(responseCountdown / 60)}:${String(responseCountdown % 60).padStart(2, '0')}`}
+                    </p>
+                  )}
+                </div>
                 <div className="space-y-2">
                   <Button
                     onClick={() => recordStoreResponse('arrived')}
