@@ -50,24 +50,47 @@ Deno.serve(async (req: Request) => {
     }
   } catch { /* no body */ }
 
-  let query = supabase
-    .from("admin_broadcasts")
-    .select("*")
-    .eq("status", "pending");
+  const leaseOwner = `dispatch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
+  // Atomically claim broadcasts to process (FOR UPDATE SKIP LOCKED — no duplicate sends)
+  let claimedIds: string[];
   if (onlyId) {
-    query = query.eq("id", onlyId);
+    // Single specific broadcast — claim it if still pending
+    const { data: claimed } = await supabase.rpc("claim_admin_broadcasts", {
+      p_lease_owner: leaseOwner,
+      p_limit: 1,
+    });
+    const all = (claimed as Array<{ id: string }> | null)?.map((r) => r.id) ?? [];
+    claimedIds = onlyId && all.includes(onlyId) ? [onlyId] : all;
+    if (onlyId && claimedIds.length === 0) {
+      // Already claimed or not pending — check current status
+      const { data: existing } = await supabase
+        .from("admin_broadcasts").select("id, status").eq("id", onlyId).maybeSingle();
+      if (existing?.status === "sent") {
+        return new Response(JSON.stringify({ processed: 0, results: [], reason: "already_sent" }),
+          { status: 200, headers: { ...CORS, "Content-Type": "application/json" } });
+      }
+    }
   } else {
-    query = query.or("send_at.is.null,send_at.lte." + new Date().toISOString());
+    const { data: claimed, error: claimErr } = await supabase.rpc("claim_admin_broadcasts", {
+      p_lease_owner: leaseOwner,
+      p_limit: 20,
+    });
+    if (claimErr) {
+      return new Response(JSON.stringify({ error: claimErr.message }), {
+        status: 500, headers: { ...CORS, "Content-Type": "application/json" },
+      });
+    }
+    claimedIds = (claimed as Array<{ id: string }> | null)?.map((r) => r.id) ?? [];
   }
 
-  const { data: broadcasts, error } = await query.limit(20);
-  if (error) {
-    return new Response(JSON.stringify({ error: error.message }), {
-      status: 500,
-      headers: { ...CORS, "Content-Type": "application/json" },
-    });
+  if (claimedIds.length === 0) {
+    return new Response(JSON.stringify({ processed: 0, results: [] }),
+      { status: 200, headers: { ...CORS, "Content-Type": "application/json" } });
   }
+
+  const { data: broadcasts } = await supabase
+    .from("admin_broadcasts").select("*").in("id", claimedIds);
 
   const results: Array<{ id: string; recipients: number; status: string }> = [];
 
@@ -76,11 +99,7 @@ Deno.serve(async (req: Request) => {
       const recipientIds = await resolveAudience(supabase, b);
 
       if (recipientIds.length === 0) {
-        await supabase.from("admin_broadcasts").update({
-          status: "failed",
-          error: "No recipients matched audience",
-          sent_at: new Date().toISOString(),
-        }).eq("id", b.id);
+        await supabase.rpc("fail_admin_broadcast", { p_id: b.id, p_error: "No recipients matched audience" });
         results.push({ id: b.id, recipients: 0, status: "failed" });
         continue;
       }
@@ -119,27 +138,18 @@ Deno.serve(async (req: Request) => {
         const pushRes = await supabase.functions.invoke("send-push", { body: pushBody });
         if (pushRes.error) {
           pushWarning = `send-push: ${pushRes.error.message}`;
-          console.error(`Push failed for broadcast ${b.id}:`, pushWarning);
+          console.error(`[dispatch-broadcasts] push failed for ${b.id}:`, pushWarning);
         }
       } catch (pushErr) {
         pushWarning = `send-push: ${(pushErr as Error).message}`;
-        console.error(`Push failed for broadcast ${b.id}:`, pushErr);
+        console.error(`[dispatch-broadcasts] push failed for ${b.id}:`, pushErr);
       }
 
-      await supabase.from("admin_broadcasts").update({
-        status: "sent",
-        recipients_count: recipientIds.length,
-        sent_at: new Date().toISOString(),
-        error: pushWarning,
-      }).eq("id", b.id);
-
+      // Atomic completion — clears lease
+      await supabase.rpc("complete_admin_broadcast", { p_id: b.id, p_sent_count: recipientIds.length });
       results.push({ id: b.id, recipients: recipientIds.length, status: "sent" });
     } catch (e) {
-      await supabase.from("admin_broadcasts").update({
-        status: "failed",
-        error: (e as Error).message,
-        sent_at: new Date().toISOString(),
-      }).eq("id", b.id);
+      await supabase.rpc("fail_admin_broadcast", { p_id: b.id, p_error: (e as Error).message });
       results.push({ id: b.id, recipients: 0, status: "failed" });
     }
   }

@@ -36,12 +36,14 @@ Deno.serve(async (req: Request) => {
     };
 
     if (!delivery_id) return json({ error: "delivery_id is required" }, 400);
+    if (!idempotency_key) return json({ error: "idempotency_key is required" }, 400);
 
     // Verify delivery exists, belongs to this store, and is in the correct state.
-    // Amount is derived from trusted DB columns — never from the client.
+    // Amount = payout_amount = store_total_amount (set by trigger from quote snapshot).
+    // commission_amount is Rider's fee — do NOT add it to the Store charge.
     const { data: delivery, error: deliveryErr } = await supabase
       .from("deliveries")
-      .select("id, store_user_id, status, payment_status, payout_amount, commission_amount")
+      .select("id, store_user_id, status, payment_status, payout_amount")
       .eq("id", delivery_id)
       .maybeSingle();
 
@@ -54,7 +56,9 @@ Deno.serve(async (req: Request) => {
       return json({ error: "Delivery has already been paid" }, 409);
     }
 
-    const amount_egp = Number(delivery.payout_amount ?? 0) + Number(delivery.commission_amount ?? 0);
+    // store_total_amount = payout_amount (set by trigger). commission_amount is rider's
+    // internal fee — never charged to the store.
+    const amount_egp = Number(delivery.payout_amount ?? 0);
     if (amount_egp <= 0) return json({ error: "Delivery has no charge amount set" }, 400);
 
     // Get the store's default saved card token
@@ -95,80 +99,114 @@ Deno.serve(async (req: Request) => {
     const creditUsed = Math.min(storeCredit, amount_egp);
     const chargeEgp = amount_egp - creditUsed;
 
+    // ── Claim idempotent payment attempt ────────────────────────────────────
+    // Returns existing attempt if this key was already processed (safe retry).
+    const { data: attemptData, error: attemptErr } = await supabase.rpc(
+      "claim_payment_attempt",
+      {
+        p_idempotency_key:   idempotency_key,
+        p_store_user_id:     user.id,
+        p_delivery_id:       delivery_id,
+        p_total_amount_egp:  amount_egp,
+        p_credit_deduct_egp: creditUsed,
+      },
+    );
+    if (attemptErr) {
+      console.error("[charge-delivery] claim_payment_attempt failed:", attemptErr);
+      return json({ error: "Failed to claim payment attempt. Please try again." }, 500);
+    }
+
+    const attempt = attemptData as {
+      attempt_id: string;
+      credit_status: string;
+      card_status: string;
+      credit_deducted_egp: number;
+      card_amount_egp: number;
+      payment_intent_id: string | null;
+    };
+
+    // Idempotency: if already fully paid, return success
+    if (attempt.card_status === "paid") {
+      return json({ success: true, credit_used: attempt.credit_deducted_egp, charged: attempt.card_amount_egp, idempotent: true });
+    }
+
     // If credit covers the full amount, delegate to the atomic credit function.
-    if (chargeEgp <= 0) {
-      const idemKey = idempotency_key || `card-charge-${delivery_id}`;
+    if (chargeEgp <= 0 || attempt.card_status === "not_needed") {
       const { data: creditResult, error: creditErr } = await supabase.rpc(
         "spend_store_credit_and_activate_delivery",
         {
-          p_store_user_id: user.id,
-          p_delivery_id: delivery_id,
-          p_idempotency_key: idemKey,
+          p_store_user_id:   user.id,
+          p_delivery_id:     delivery_id,
+          p_idempotency_key: idempotency_key,
         },
       );
       if (creditErr) return json({ error: "Payment failed: " + creditErr.message }, 500);
-      const r = creditResult as { error?: string; success?: boolean; charge?: number; balance_after?: number };
+      const r = creditResult as { error?: string; success?: boolean };
       if (r?.error) return json({ error: r.error }, 400);
       return json({ success: true, transaction_id: null, intent_id: null, credit_used: creditUsed, charged: 0 });
     }
 
-    // Partial credit: atomically deduct the credit portion before attempting card charge.
-    let creditDeducted = 0;
-    if (creditUsed > 0) {
-      const idemKey = idempotency_key
-        ? `${idempotency_key}-credit`
-        : `card-charge-credit-${delivery_id}`;
+    // Partial or no credit — deduct credit portion if not already done
+    if (creditUsed > 0 && attempt.credit_status !== "deducted" && attempt.credit_status !== "compensated") {
       const { data: deductResult, error: deductErr } = await supabase.rpc(
         "deduct_store_credit_for_card_charge",
         {
-          p_user_id: user.id,
-          p_amount: creditUsed,
-          p_delivery_id: delivery_id,
-          p_idempotency_key: idemKey,
+          p_user_id:         user.id,
+          p_amount:          creditUsed,
+          p_delivery_id:     delivery_id,
+          p_idempotency_key: `${idempotency_key}-credit`,
         },
       );
       if (deductErr) return json({ error: "Failed to apply store credit: " + deductErr.message }, 500);
       const dr = deductResult as { error?: string; success?: boolean };
       if (dr?.error) return json({ error: dr.error }, 400);
-      creditDeducted = creditUsed;
     }
 
     const chargeCents = Math.round(chargeEgp * 100);
 
-    // Create a payment intent record
-    const { data: intent, error: intentError } = await supabase
-      .from("payment_intents")
-      .insert({
-        user_id: user.id,
-        delivery_id: delivery_id || null,
-        intent_type: "delivery_payment",
-        amount_cents: chargeCents,
-        status: "pending",
-        credit_applied: creditDeducted,
-      })
-      .select("id")
-      .single();
+    // Reuse existing intent if this key was already attempted
+    let intentId = attempt.payment_intent_id;
+    if (!intentId) {
+      const { data: intent, error: intentError } = await supabase
+        .from("payment_intents")
+        .insert({
+          user_id:        user.id,
+          delivery_id:    delivery_id || null,
+          intent_type:    "delivery_payment",
+          amount_cents:   chargeCents,
+          status:         "pending",
+          credit_applied: creditUsed,
+        })
+        .select("id")
+        .single();
 
-    if (intentError || !intent) {
-      // Roll back credit deduction if intent creation failed
-      if (creditDeducted > 0) {
-        await supabase.rpc("increment_store_credit", { p_user_id: user.id, p_amount: creditDeducted });
+      if (intentError || !intent) {
+        // Credit was deducted but intent creation failed — compensate idempotently
+        if (creditUsed > 0) {
+          await supabase.rpc("compensate_payment_attempt_credit", { p_attempt_id: attempt.attempt_id });
+        }
+        throw new Error("Failed to create payment intent");
       }
-      throw new Error("Failed to create payment intent");
+      intentId = intent.id as string;
+      // Link intent to attempt
+      await supabase.from("payment_attempts")
+        .update({ payment_intent_id: intentId, card_status: "initiated", updated_at: new Date().toISOString() })
+        .eq("id", attempt.attempt_id);
     }
 
     // Use Paymob Pay with saved token (recurring/silent charge)
     let paymentToken: string;
     try {
-      paymentToken = await getPaymentToken(secretKey, integrationId, chargeCents, intent.id, {
+      paymentToken = await getPaymentToken(secretKey, integrationId, chargeCents, intentId, {
         firstName, lastName, phone, email,
       });
     } catch (tokenErr: unknown) {
       const msg = tokenErr instanceof Error ? tokenErr.message : String(tokenErr);
       console.error("[charge-delivery] Failed to get payment token:", msg);
-      await supabase.from("payment_intents").update({ status: "failed" }).eq("id", intent.id);
-      if (creditDeducted > 0) {
-        await supabase.rpc("increment_store_credit", { p_user_id: user.id, p_amount: creditDeducted });
+      await supabase.from("payment_intents").update({ status: "failed" }).eq("id", intentId);
+      // Idempotent credit compensation via atomic RPC (safe to retry)
+      if (creditUsed > 0) {
+        await supabase.rpc("compensate_payment_attempt_credit", { p_attempt_id: attempt.attempt_id });
       }
       return json({ error: `Payment setup failed: ${msg}` }, 402);
     }
@@ -194,9 +232,10 @@ Deno.serve(async (req: Request) => {
 
     if (!paymobRes.ok || !success) {
       const reason = String((paymobData as Record<string, unknown>)?.data?.message || paymobData.message || "Payment declined");
-      await supabase.from("payment_intents").update({ status: "failed" }).eq("id", intent.id);
-      if (creditDeducted > 0) {
-        await supabase.rpc("increment_store_credit", { p_user_id: user.id, p_amount: creditDeducted });
+      await supabase.from("payment_intents").update({ status: "failed" }).eq("id", intentId);
+      // Idempotent credit compensation — safe to retry; never double-compensates
+      if (creditUsed > 0) {
+        await supabase.rpc("compensate_payment_attempt_credit", { p_attempt_id: attempt.attempt_id });
       }
       return json({ error: reason }, 402);
     }
@@ -205,7 +244,7 @@ Deno.serve(async (req: Request) => {
     await supabase.from("payment_intents").update({
       status: "paid",
       paymob_order_id: transactionId,
-    }).eq("id", intent.id);
+    }).eq("id", intentId);
 
     await supabase
       .from("deliveries")
@@ -213,7 +252,12 @@ Deno.serve(async (req: Request) => {
       .eq("id", delivery_id)
       .eq("status", "pending");
 
-    return json({ success: true, transaction_id: transactionId, intent_id: intent.id, credit_used: creditDeducted, charged: chargeEgp });
+    // Mark attempt completed
+    await supabase.from("payment_attempts")
+      .update({ card_status: "paid", updated_at: new Date().toISOString() })
+      .eq("id", attempt.attempt_id);
+
+    return json({ success: true, transaction_id: transactionId, intent_id: intentId, credit_used: creditUsed, charged: chargeEgp });
   } catch (err: unknown) {
     console.error("[charge-delivery] error:", err);
     return json({ error: err instanceof Error ? err.message : "Unknown error" }, 500);

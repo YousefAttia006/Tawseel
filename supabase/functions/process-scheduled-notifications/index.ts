@@ -78,29 +78,40 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const now = new Date().toISOString();
+    const leaseOwner = `process-sched-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-    const { data: campaigns, error } = await supabase
-      .from("notification_campaigns")
-      .select("*")
-      .or(`and(status.eq.scheduled,scheduled_for.lte.${now}),and(status.eq.recurring,next_send_at.lte.${now})`);
+    // Recover any expired leases before claiming new ones
+    await supabase.rpc("recover_expired_notification_leases");
 
-    if (error) {
-      return new Response(JSON.stringify({ error: error.message }), {
+    // Atomically claim up to 10 due campaigns (FOR UPDATE SKIP LOCKED — no race condition)
+    const { data: claimedIds, error: claimErr } = await supabase.rpc(
+      "claim_notification_campaigns",
+      { p_lease_owner: leaseOwner, p_limit: 10 },
+    );
+
+    if (claimErr) {
+      return new Response(JSON.stringify({ error: claimErr.message }), {
         status: 500,
         headers: { ...CORS, "Content-Type": "application/json" },
       });
     }
 
-    if (!Array.isArray(campaigns) || campaigns.length === 0) {
+    const ids = (claimedIds as Array<{ id: string }> | null)?.map((r) => r.id) ?? [];
+    if (ids.length === 0) {
       return new Response(JSON.stringify({ ok: true, processed: 0 }), {
         headers: { ...CORS, "Content-Type": "application/json" },
       });
     }
 
+    // Load full campaign data for the claimed IDs
+    const { data: campaigns } = await supabase
+      .from("notification_campaigns")
+      .select("*")
+      .in("id", ids);
+
     const processed: Array<{ id: string; sent?: number; status: string; error?: string }> = [];
 
-    for (const campaign of campaigns) {
+    for (const campaign of campaigns ?? []) {
       try {
         const pushBody: Record<string, unknown> = {
           title: campaign.title,
@@ -119,11 +130,7 @@ Deno.serve(async (req: Request) => {
         } else if (Array.isArray(campaign.target_ids) && campaign.target_ids.length > 0) {
           pushBody.user_ids = campaign.target_ids;
         } else {
-          // No valid target — skip
-          await supabase.from("notification_campaigns").update({
-            status: "failed",
-            updated_at: new Date().toISOString(),
-          }).eq("id", campaign.id);
+          await supabase.rpc("fail_notification_campaign", { p_id: campaign.id, p_error: "No valid target" });
           processed.push({ id: campaign.id, status: "failed", error: "No valid target" });
           continue;
         }
@@ -132,31 +139,24 @@ Deno.serve(async (req: Request) => {
         const pushRes = await supabase.functions.invoke("send-push", { body: pushBody });
         const sent = (pushRes.data as { sent_count?: number })?.sent_count ?? 0;
 
-        if (campaign.is_recurring) {
-          const next = computeNextSendAt(campaign as Record<string, unknown>, new Date());
-          await supabase.from("notification_campaigns").update({
-            last_sent_at: new Date().toISOString(),
-            total_sends: ((campaign.total_sends as number) ?? 0) + 1,
-            sent_count: sent,
-            next_send_at: next ? next.toISOString() : null,
-            status: next ? "recurring" : "sent",
-            updated_at: new Date().toISOString(),
-          }).eq("id", campaign.id);
-        } else {
-          await supabase.from("notification_campaigns").update({
-            status: "sent",
-            sent_at: new Date().toISOString(),
-            sent_count: sent,
-            updated_at: new Date().toISOString(),
-          }).eq("id", campaign.id);
-        }
+        const isRecurring = !!campaign.is_recurring;
+        const nextSendAt = isRecurring
+          ? computeNextSendAt(campaign as Record<string, unknown>, new Date())?.toISOString() ?? null
+          : null;
+
+        // Atomic completion via RPC — clears lease, updates status/counters
+        await supabase.rpc("complete_notification_campaign", {
+          p_id:           campaign.id,
+          p_is_recurring: isRecurring,
+          p_next_send_at: nextSendAt,
+          p_sent_count:   sent,
+        });
 
         processed.push({ id: campaign.id, sent, status: "sent" });
       } catch (err) {
-        await supabase.from("notification_campaigns").update({
-          status: "failed",
-          updated_at: new Date().toISOString(),
-        }).eq("id", campaign.id);
+        await supabase.rpc("fail_notification_campaign", {
+          p_id: campaign.id, p_error: (err as Error).message,
+        });
         processed.push({ id: campaign.id, status: "failed", error: (err as Error).message });
       }
     }

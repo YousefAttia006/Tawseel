@@ -375,7 +375,7 @@ export default function DriverDashboard() {
   const updateDeliveryStatus = async (newStatus: string) => {
     if (!activeDelivery || !user || !driverProfile) return;
 
-    // Geofence check for store arrival
+    // Geofence check for store arrival (client-side early feedback only — backend is authoritative)
     if (newStatus === 'arriving_pickup' && activeDelivery.pickup_lat && activeDelivery.pickup_lng) {
       setGeofenceChecking(true);
       const geo = await checkGeofenceArrival(activeDelivery.pickup_lat, activeDelivery.pickup_lng, 'store');
@@ -383,7 +383,7 @@ export default function DriverDashboard() {
       if (!geo.ok) return;
     }
 
-    // Geofence check for drop-off arrival
+    // Geofence check for drop-off arrival (client-side early feedback only)
     if (newStatus === 'delivered' && activeDelivery.dropoff_lat && activeDelivery.dropoff_lng) {
       setGeofenceChecking(true);
       const geo = await checkGeofenceArrival(activeDelivery.dropoff_lat, activeDelivery.dropoff_lng, 'dropoff');
@@ -391,41 +391,63 @@ export default function DriverDashboard() {
       if (!geo.ok) return;
     }
 
-    // Delivery completion uses server-authoritative RPC (calculates commission server-side)
+    // Delivery completion — always uses the backend RPC.
+    // The RPC handles all financial ledger entries, Rider state reset, and delivery marking.
+    // The client must NOT calculate commission, balance, or write any financial rows.
     if (newStatus === 'delivered') {
       const { data: completeResult, error: completeError } = await supabase.rpc(
         'complete_delivery_atomic',
         { p_delivery_id: activeDelivery.id }
       );
-      if (completeError || (completeResult as { error?: string })?.error) {
-        const msg = (completeResult as { error?: string })?.error || (lang === 'ar' ? 'تعذّر إكمال الطلب' : 'Could not complete delivery.');
+      const result = completeResult as { ok?: boolean; error_code?: string; error_ar?: string } | null;
+      if (completeError || result?.ok === false) {
+        const msg = (lang === 'ar' ? result?.error_ar : null)
+          || (lang === 'ar' ? 'تعذّر إكمال الطلب' : 'Could not complete delivery. Please try again.');
         toast.error(msg);
         return;
       }
-      // Reflect completion in local state
-      setActiveDelivery((prev: any) => ({ ...prev, status: 'delivered', delivered_at: new Date().toISOString() }));
-    } else {
-      const updates: any = { status: newStatus };
-      if (newStatus === 'arriving_pickup') updates.arrived_pickup_at = new Date().toISOString();
 
-      // Optimistic update — apply immediately so UI doesn't lag
-      setActiveDelivery((prev: any) => ({ ...prev, ...updates }));
-
-      const { error: updateError, count } = await supabase
-        .from('deliveries')
-        .update(updates, { count: 'exact' })
-        .eq('id', activeDelivery.id)
-        .eq('driver_user_id', user.id);
-
-      if (updateError || count === 0) {
-        // Revert optimistic update — delivery was modified or cancelled
-        setActiveDelivery((prev: any) => ({ ...prev, status: activeDelivery.status }));
-        toast.error(lang === 'ar' ? 'تعذّر تحديث حالة الطلب' : 'Could not update delivery status. It may have been cancelled.');
-        return;
+      // Refresh Rider profile from DB — never calculate balance client-side
+      const { data: freshProfile } = await supabase
+        .from('driver_profiles')
+        .select('balance, trial_deliveries_completed, total_deliveries, driver_status, is_online')
+        .eq('user_id', user.id)
+        .single();
+      if (freshProfile) {
+        setDriverProfile((prev: any) => ({ ...prev, ...freshProfile }));
       }
+
+      setActiveDelivery(null);
+      setStoreProfile(null);
+      setDriverStatus('online');
+      toast.success(t.delivery.delivered);
+
+      // Notify store of completion (notification only — no financial side-effects)
+      await sendOrderStatusNotification(activeDelivery, newStatus, t.cancellation);
+      return;
     }
 
-    // Play sound and notify store when driver arrives at pickup
+    // Non-completion status transitions
+    const updates: any = { status: newStatus };
+    if (newStatus === 'arriving_pickup') updates.arrived_pickup_at = new Date().toISOString();
+
+    // Optimistic update — apply immediately so UI doesn't lag
+    setActiveDelivery((prev: any) => ({ ...prev, ...updates }));
+
+    const { error: updateError, count } = await supabase
+      .from('deliveries')
+      .update(updates, { count: 'exact' })
+      .eq('id', activeDelivery.id)
+      .eq('driver_user_id', user.id);
+
+    if (updateError || count === 0) {
+      // Revert optimistic update — delivery was modified or cancelled
+      setActiveDelivery((prev: any) => ({ ...prev, status: activeDelivery.status }));
+      toast.error(lang === 'ar' ? 'تعذّر تحديث حالة الطلب' : 'Could not update delivery status. It may have been cancelled.');
+      return;
+    }
+
+    // Play sound when driver arrives at pickup
     if (newStatus === 'arriving_pickup') {
       playOrderNotification();
     }
@@ -447,44 +469,7 @@ export default function DriverDashboard() {
     // Send notification
     await sendOrderStatusNotification(activeDelivery, newStatus, t.cancellation);
 
-    if (newStatus === 'delivered') {
-      const isTrial = driverProfile.trial_deliveries_completed < 10;
-      const commission = isTrial ? 0 : driverProfile.commission_per_delivery;
-      const newBalance = driverProfile.balance - commission;
-      const newTrialCount = driverProfile.trial_deliveries_completed + 1;
-      const newTotalDeliveries = (driverProfile.total_deliveries || 0) + 1;
-
-      await supabase.from('driver_profiles').update({
-        balance: newBalance,
-        trial_deliveries_completed: newTrialCount,
-        total_deliveries: newTotalDeliveries,
-        driver_status: 'online',
-        is_online: true,
-      }).eq('user_id', user.id);
-
-      if (commission > 0) {
-        await supabase.from('driver_balance_transactions').insert({
-          driver_user_id: user.id,
-          type: 'commission',
-          amount: -commission,
-          delivery_id: activeDelivery.id,
-          description: t.admin.commissionForDelivery,
-        });
-      }
-
-      setDriverProfile((prev: any) => ({
-        ...prev,
-        balance: newBalance,
-        trial_deliveries_completed: newTrialCount,
-        total_deliveries: newTotalDeliveries,
-      }));
-      setActiveDelivery(null);
-      setStoreProfile(null);
-      setDriverStatus('online');
-      toast.success(t.delivery.delivered);
-    } else {
-      setActiveDelivery((prev) => prev ? { ...prev, ...updates } : prev);
-    }
+    setActiveDelivery((prev) => prev ? { ...prev, ...updates } : prev);
   };
 
   const statusActions: Record<string, { label: string; next: string }> = {
