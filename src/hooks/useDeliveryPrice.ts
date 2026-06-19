@@ -13,19 +13,30 @@ interface PriceResult {
   error: boolean;
   routePath: { lat: number; lng: number }[];
   outOfZone: boolean;
+  /** Zone name returned by server, or null when no zone matched */
+  zoneName: string | null;
+  /** 'unsupported_area' | 'pricing_not_configured' | null */
+  errorCode: string | null;
 }
 
-/** No-op: pricing is now computed server-side; no client cache to invalidate. */
-export function invalidatePricingCache() {}
-
-interface DeliveryQuote {
+interface ZoneQuoteResponse {
   ok: boolean;
+  zone_id?: string;
+  zone_name?: string;
   distance_km?: number;
-  delivery_fee?: number;
-  platform_fee?: number;
-  total?: number;
+  store_total_amount?: number;
+  platform_fee_amount?: number;
+  rider_earning_amount?: number;
+  currency?: string;
+  range_from_km?: number;
+  range_to_km?: number;
   error?: string;
+  error_ar?: string;
+  error_code?: string;
 }
+
+/** No-op: pricing is now zone-based and computed server-side. */
+export function invalidatePricingCache() {}
 
 export function useDeliveryPrice(
   pickup: Coords | null,
@@ -37,6 +48,8 @@ export function useDeliveryPrice(
   const [error, setError] = useState(false);
   const [routePath, setRoutePath] = useState<{ lat: number; lng: number }[]>([]);
   const [outOfZone, setOutOfZone] = useState(false);
+  const [zoneName, setZoneName] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const serviceRef = useRef<google.maps.DirectionsService | null>(null);
   const requestIdRef = useRef(0);
 
@@ -48,6 +61,8 @@ export function useDeliveryPrice(
       setLoading(false);
       setRoutePath([]);
       setOutOfZone(false);
+      setZoneName(null);
+      setErrorCode(null);
       return;
     }
 
@@ -58,34 +73,41 @@ export function useDeliveryPrice(
       setLoading(true);
       setError(false);
       setOutOfZone(false);
+      setZoneName(null);
+      setErrorCode(null);
 
       try {
-        // Fetch server-authoritative price quote (uses haversine on the backend)
+        // Trusted server-side zone quote — zone found by pickup point,
+        // distance computed via haversine, price from zone km_ranges.
         const { data: quoteData, error: quoteError } = await supabase.rpc(
           'get_delivery_quote',
           {
             p_pickup_lat: pickup.lat,
             p_pickup_lng: pickup.lng,
-            p_dest_lat: dropoff.lat,
-            p_dest_lng: dropoff.lng,
+            p_dest_lat:   dropoff.lat,
+            p_dest_lng:   dropoff.lng,
           }
         );
 
         if (isCancelled || requestId !== requestIdRef.current) return;
 
         if (quoteError) {
-          setDistanceKm(null); setFinalPrice(null);
-          setError(true); setLoading(false); setRoutePath([]);
+          setDistanceKm(null);
+          setFinalPrice(null);
+          setError(true);
+          setLoading(false);
+          setRoutePath([]);
           return;
         }
 
-        const quote = quoteData as DeliveryQuote;
+        const quote = quoteData as ZoneQuoteResponse;
 
         if (!quote.ok) {
-          // Distance exceeds 15 km or other server rejection
           setDistanceKm(quote.distance_km ?? null);
           setFinalPrice(null);
           setOutOfZone(true);
+          setErrorCode(quote.error_code ?? null);
+          setZoneName(quote.zone_name ?? null);
           setError(false);
           setLoading(false);
           setRoutePath([]);
@@ -93,9 +115,15 @@ export function useDeliveryPrice(
         }
 
         setDistanceKm(quote.distance_km ?? null);
-        setFinalPrice(quote.total ?? null);
+        setFinalPrice(quote.store_total_amount ?? null);
+        setZoneName(quote.zone_name ?? null);
+        setErrorCode(null);
+        setOutOfZone(false);
+        setError(false);
+        setLoading(false);
 
-        // Fetch route path from Google Maps for visual display only
+        // Fetch route path from Google Maps for visual display only.
+        // This result is NOT used for pricing — server haversine is authoritative.
         if (window.google?.maps?.DirectionsService) {
           if (!serviceRef.current) {
             serviceRef.current = new google.maps.DirectionsService();
@@ -110,28 +138,42 @@ export function useDeliveryPrice(
             (result, status) => {
               if (isCancelled || requestId !== requestIdRef.current) return;
               if (status === google.maps.DirectionsStatus.OK && result) {
-                const path = result.routes[0]?.overview_path?.map(
-                  (p: google.maps.LatLng) => ({ lat: p.lat(), lng: p.lng() })
-                ) || [];
+                const path =
+                  result.routes[0]?.overview_path?.map((p: google.maps.LatLng) => ({
+                    lat: p.lat(),
+                    lng: p.lng(),
+                  })) ?? [];
                 setRoutePath(path);
               }
             }
           );
         }
-
-        setError(false);
-        setLoading(false);
       } catch {
         if (!isCancelled) {
-          setDistanceKm(null); setFinalPrice(null);
-          setError(true); setLoading(false); setRoutePath([]);
+          setDistanceKm(null);
+          setFinalPrice(null);
+          setError(true);
+          setLoading(false);
+          setRoutePath([]);
         }
       }
     };
 
     const timer = setTimeout(calculate, 500);
-    return () => { isCancelled = true; clearTimeout(timer); };
+    return () => {
+      isCancelled = true;
+      clearTimeout(timer);
+    };
   }, [pickup?.lat, pickup?.lng, dropoff?.lat, dropoff?.lng]);
 
-  return { loading, distanceKm, finalPrice, error, routePath, outOfZone };
+  return {
+    loading,
+    distanceKm,
+    finalPrice,
+    error,
+    routePath,
+    outOfZone,
+    zoneName,
+    errorCode,
+  };
 }
