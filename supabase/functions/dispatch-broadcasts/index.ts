@@ -121,14 +121,19 @@ Deno.serve(async (req: Request) => {
           .ignoreDuplicates();
       }
 
-      // Only send to recipients who haven't been marked 'sent' yet
-      const { data: pendingRecords } = await supabase
+      // FPD-010: atomically claim ONLY 'pending' records (pending -> sending).
+      // This single UPDATE is the per-record claim: concurrent workers cannot
+      // claim the same row, and 'uncertain'/'failed'/'sent' rows are NOT picked up
+      // — uncertain records are never auto-resent.
+      const claimedAt = new Date().toISOString();
+      const { data: claimedRecords } = await supabase
         .from("broadcast_send_records")
-        .select("recipient_user_id")
+        .update({ status: "sending", lease_owner: leaseOwner, claimed_at: claimedAt, updated_at: claimedAt })
         .eq("broadcast_id", b.id)
         .eq("channel", "push")
-        .neq("status", "sent");
-      const pendingIds = (pendingRecords ?? []).map((r: { recipient_user_id: string }) => r.recipient_user_id);
+        .eq("status", "pending")
+        .select("recipient_user_id");
+      const pendingIds = (claimedRecords ?? []).map((r: { recipient_user_id: string }) => r.recipient_user_id);
 
       // Insert in-app notification rows (idempotent by design — notifications are append-only)
       if (pendingIds.length > 0) {
@@ -168,8 +173,9 @@ Deno.serve(async (req: Request) => {
         console.error(`[dispatch-broadcasts] push threw for ${b.id}:`, pushErr);
       }
 
-      // Mark durable records: 'sent' on success, 'uncertain' on push failure
-      // (uncertain = don't blindly resend; require Admin review)
+      // Mark the records WE claimed: 'sent' on success, 'uncertain' on push
+      // failure (uncertain = crash/ambiguous; do not blindly resend — Admin review).
+      // Scoped to status='sending' so we only transition rows from this claim.
       if (pendingIds.length > 0) {
         const markStatus = pushOk ? "sent" : "uncertain";
         await supabase
@@ -177,6 +183,7 @@ Deno.serve(async (req: Request) => {
           .update({ status: markStatus, sent_at: pushOk ? new Date().toISOString() : null, updated_at: new Date().toISOString() })
           .eq("broadcast_id", b.id)
           .eq("channel", "push")
+          .eq("status", "sending")
           .in("recipient_user_id", pendingIds);
       }
 

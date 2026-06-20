@@ -48,6 +48,29 @@ function computeNextSendAt(campaign: Record<string, unknown>, afterDate: Date): 
   return null;
 }
 
+/** Resolve the recipient user IDs for a campaign (mirrors send-push targeting). */
+async function resolveCampaignAudience(
+  supabase: ReturnType<typeof createClient>,
+  campaign: Record<string, unknown>,
+): Promise<string[]> {
+  const target = campaign.target_type as string;
+  if (target === "all_drivers") {
+    const { data } = await supabase.from("user_roles").select("user_id").eq("role", "driver");
+    return [...new Set((data ?? []).map((r: { user_id: string }) => r.user_id))];
+  }
+  if (target === "all_stores") {
+    const { data } = await supabase.from("user_roles").select("user_id").eq("role", "store");
+    return [...new Set((data ?? []).map((r: { user_id: string }) => r.user_id))];
+  }
+  if (target === "all_users") {
+    const { data } = await supabase.from("user_roles").select("user_id");
+    return [...new Set((data ?? []).map((r: { user_id: string }) => r.user_id))];
+  }
+  const ids = campaign.target_ids;
+  if (Array.isArray(ids) && ids.length > 0) return [...new Set(ids as string[])];
+  return [];
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
 
@@ -113,31 +136,68 @@ Deno.serve(async (req: Request) => {
 
     for (const campaign of campaigns ?? []) {
       try {
-        const pushBody: Record<string, unknown> = {
-          title: campaign.title,
-          body: campaign.body,
-          data: { type: "campaign", campaign_id: campaign.id },
-          campaign_id: campaign.id,
-        };
-
-        const target = campaign.target_type as string;
-        if (target === "all_drivers") {
-          pushBody.target = "all_drivers";
-        } else if (target === "all_stores") {
-          pushBody.target = "all_stores";
-        } else if (target === "all_users") {
-          pushBody.target = "all_users";
-        } else if (Array.isArray(campaign.target_ids) && campaign.target_ids.length > 0) {
-          pushBody.user_ids = campaign.target_ids;
-        } else {
+        // FPD-010: resolve the recipient set so we can create durable per-recipient
+        // records (mirrors admin_broadcasts). Crash-safe: records persist across runs.
+        const recipientIds = await resolveCampaignAudience(supabase, campaign as Record<string, unknown>);
+        if (recipientIds.length === 0) {
           await supabase.rpc("fail_notification_campaign", { p_id: campaign.id, p_error: "No valid target" });
           processed.push({ id: campaign.id, status: "failed", error: "No valid target" });
           continue;
         }
 
-        // Call send-push as service role (internal call)
-        const pushRes = await supabase.functions.invoke("send-push", { body: pushBody });
-        const sent = (pushRes.data as { sent_count?: number })?.sent_count ?? 0;
+        // Durable per-recipient records (idempotent insert — no duplicates on retry).
+        const recRows = recipientIds.map((uid) => ({
+          campaign_id: campaign.id, recipient_user_id: uid, channel: "push", status: "pending",
+        }));
+        for (let i = 0; i < recRows.length; i += 500) {
+          await supabase.from("campaign_send_records")
+            .insert(recRows.slice(i, i + 500))
+            .onConflict("campaign_id,recipient_user_id,channel")
+            .ignoreDuplicates();
+        }
+
+        // Atomically claim ONLY 'pending' records (pending -> sending). Never
+        // re-send 'uncertain'/'sent'. Concurrent workers can't claim the same row.
+        const claimedAt = new Date().toISOString();
+        const { data: claimedRecs } = await supabase
+          .from("campaign_send_records")
+          .update({ status: "sending", lease_owner: leaseOwner, claimed_at: claimedAt, updated_at: claimedAt })
+          .eq("campaign_id", campaign.id)
+          .eq("channel", "push")
+          .eq("status", "pending")
+          .select("recipient_user_id");
+        const pendingIds = (claimedRecs ?? []).map((r: { recipient_user_id: string }) => r.recipient_user_id);
+
+        const pushBody: Record<string, unknown> = {
+          title: campaign.title,
+          body: campaign.body,
+          data: { type: "campaign", campaign_id: campaign.id },
+          campaign_id: campaign.id,
+          user_ids: pendingIds,
+        };
+
+        // Call send-push as service role (internal call) — only for claimed recipients.
+        let sent = 0;
+        let pushOk = false;
+        if (pendingIds.length > 0) {
+          const pushRes = await supabase.functions.invoke("send-push", { body: pushBody });
+          sent = (pushRes.data as { sent_count?: number })?.sent_count ?? 0;
+          pushOk = !pushRes.error;
+        } else {
+          pushOk = true; // nothing new to send (all already sent/uncertain)
+        }
+
+        // Mark the records we claimed: 'sent' on success, 'uncertain' on failure.
+        if (pendingIds.length > 0) {
+          await supabase.from("campaign_send_records")
+            .update({ status: pushOk ? "sent" : "uncertain",
+                      sent_at: pushOk ? new Date().toISOString() : null,
+                      updated_at: new Date().toISOString() })
+            .eq("campaign_id", campaign.id)
+            .eq("channel", "push")
+            .eq("status", "sending")
+            .in("recipient_user_id", pendingIds);
+        }
 
         const isRecurring = !!campaign.is_recurring;
         const nextSendAt = isRecurring
