@@ -26,6 +26,30 @@
 --      the pre-set grace deadlines.
 -- =============================================================================
 
+-- ─── 0. haversine_km helper (idempotent — also defined remotely in 20260620020000) ──
+-- Defined here so that a fresh supabase db reset can run this migration without
+-- depending on a remote-only stub. CREATE OR REPLACE is safe if it already exists.
+CREATE OR REPLACE FUNCTION haversine_km(
+  lat1 DOUBLE PRECISION, lng1 DOUBLE PRECISION,
+  lat2 DOUBLE PRECISION, lng2 DOUBLE PRECISION
+)
+RETURNS NUMERIC
+LANGUAGE plpgsql
+IMMUTABLE
+STRICT
+AS $$
+DECLARE
+  R    CONSTANT NUMERIC := 6371; -- Earth radius in km
+  dlat NUMERIC := RADIANS(lat2 - lat1);
+  dlng NUMERIC := RADIANS(lng2 - lng1);
+  a    NUMERIC;
+BEGIN
+  a := SIN(dlat / 2)^2
+       + COS(RADIANS(lat1)) * COS(RADIANS(lat2)) * SIN(dlng / 2)^2;
+  RETURN R * 2 * ASIN(SQRT(a));
+END;
+$$;
+
 -- ─── A. Add 'no_response' to store_response allowed values ──────────────────
 -- Drop the old constraint and recreate with the new value.
 ALTER TABLE public.deliveries
