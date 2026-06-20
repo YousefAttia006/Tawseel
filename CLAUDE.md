@@ -146,7 +146,7 @@ These APIs do NOT exist in Swift 5.9 — never use them:
 ## Pending Tasks
 - ⚠️ Test payment flow end-to-end on device: add card → SFSafariViewController opens → pay → browser closes → card saved in DB
 - ⚠️ Test driver signup on device: OTP → onboarding → submit (should NOT bounce back to login)
-- ⚠️ Seed `delivery_pricing` table via Admin Dashboard → Prices tab (currently empty, orders will fail)
+- ⚠️ Create at least one active delivery zone via Admin Dashboard → Zones tab before testing orders: draw polygon, set km_ranges with prices. The active pricing path uses `delivery_zones.km_ranges` — NOT `delivery_pricing`. The Prices tab (delivery_pricing) is a legacy reference table not used in the current quote flow.
 - Font visual audit across all screens (Cairo for Arabic, Inter for English)
 - ⚠️ Verify splash screen logo size looks correct on device
 
