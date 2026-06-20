@@ -39,10 +39,16 @@ Deno.serve(async (req: Request) => {
   try {
     const { delivery_id, job_id } = await req.json() as { delivery_id?: string; job_id?: string };
 
-    // Resolve the set of pending jobs to process.
+    // Resolve the set of jobs to process.
+    // FPD-007: a service_role caller passing a specific job_id (the drain worker)
+    // may have ALREADY claimed the job (status 'sending'); include that state so
+    // the claimed job is actually sent rather than silently skipped.
+    const eligible = (isServiceRole && job_id)
+      ? ["pending", "failed", "sending"]
+      : ["pending", "failed"];
     let jobsQuery = supabase.from("notification_jobs")
       .select("id, delivery_id, recipient_user_id, event_type, status")
-      .in("status", ["pending", "failed"]);
+      .in("status", eligible);
     if (job_id) jobsQuery = jobsQuery.eq("id", job_id);
     else if (delivery_id) jobsQuery = jobsQuery.eq("delivery_id", delivery_id);
     else return json({ error: "delivery_id or job_id required" }, 400);
@@ -63,36 +69,52 @@ Deno.serve(async (req: Request) => {
 
     let processed = 0;
     for (const job of jobs) {
-      // Atomic claim — durable send record pending→sending (one worker wins).
-      const { data: claim } = await supabase.rpc("claim_notification_job", { p_job_id: job.id });
-      const c = claim as { claimed?: boolean; recipient_user_id?: string; template_key?: string;
-        language?: string; event_type?: string; delivery_id?: string } | null;
-      if (!c?.claimed) continue;
+      // The drain worker pre-claims (status already 'sending'); only the
+      // pending/failed path needs to claim here (one worker wins via the RPC).
+      let recipient = job.recipient_user_id as string | undefined;
+      let eventType = job.event_type as string | undefined;
+      let langRaw: string | undefined;
+      let jobDeliveryId = job.delivery_id as string | undefined;
 
-      const tmpl = templateForEvent(c.event_type!);
+      if (job.status !== "sending") {
+        const { data: claim } = await supabase.rpc("claim_notification_job", { p_job_id: job.id });
+        const c = claim as { claimed?: boolean; recipient_user_id?: string; template_key?: string;
+          language?: string; event_type?: string; delivery_id?: string } | null;
+        if (!c?.claimed) continue; // lost the race
+        recipient = c.recipient_user_id; eventType = c.event_type;
+        langRaw = c.language; jobDeliveryId = c.delivery_id;
+      }
+
+      const tmpl = templateForEvent(eventType!);
       if (!tmpl) { await supabase.rpc("mark_notification_job", { p_job_id: job.id, p_status: "failed" }); continue; }
-      const lang = (c.language === "en" ? "en" : "ar") as "ar" | "en";
+      const lang = (langRaw === "en" ? "en" : "ar") as "ar" | "en";
       const content = renderTemplate(tmpl, lang);
 
       try {
         // In-app notification (server-derived content only — no OTP/phone/address/free text).
         await supabase.from("notifications").insert({
-          user_id: c.recipient_user_id, title: content.title, body: content.body,
-          type: c.event_type, delivery_id: c.delivery_id,
+          user_id: recipient, title: content.title, body: content.body,
+          type: eventType, delivery_id: jobDeliveryId,
         });
 
         const pushRes = await supabase.functions.invoke("send-push", {
-          body: { user_id: c.recipient_user_id, title: content.title, body: content.body,
-            data: { type: c.event_type, delivery_id: c.delivery_id } },
+          body: { user_id: recipient, title: content.title, body: content.body,
+            data: { type: eventType, delivery_id: jobDeliveryId } },
         });
 
+        // FPD-007: never mark 'sent' when zero notifications were actually sent.
+        const pushData = pushRes.data as { sent_count?: number; message_id?: string } | null;
+        const sentCount = Number(pushData?.sent_count ?? 0);
         if (pushRes.error) {
           // Provider call returned a clear error before acceptance → failed (safe retry).
           await supabase.rpc("mark_notification_job", { p_job_id: job.id, p_status: "failed" });
-        } else {
-          const ref = (pushRes.data as { message_id?: string })?.message_id ?? null;
+        } else if (sentCount > 0) {
+          const ref = pushData?.message_id ?? `sent:${sentCount}`;
           await supabase.rpc("mark_notification_job", { p_job_id: job.id, p_status: "sent", p_provider_ref: ref });
           processed++;
+        } else {
+          // Accepted call but zero deliveries (no device tokens / all failed) → not sent.
+          await supabase.rpc("mark_notification_job", { p_job_id: job.id, p_status: "failed" });
         }
       } catch (_e) {
         // Outcome uncertain (threw after possibly contacting provider) → reconcile, do not resend.

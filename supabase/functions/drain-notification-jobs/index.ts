@@ -42,10 +42,10 @@ Deno.serve(async (req: Request) => {
   );
   const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
 
-  let claimed = 0, sent = 0, failed = 0, uncertain = 0;
+  let claimed = 0, sent = 0, uncertain = 0;
 
   for (let i = 0; i < MAX_JOBS_PER_RUN; i++) {
-    // Atomically claim one pending job (SKIP LOCKED prevents double-claiming).
+    // Atomically claim one job (pending/failed -> sending). One worker wins.
     const { data: job, error: claimErr } = await supabase
       .rpc("claim_notification_job");
 
@@ -53,60 +53,47 @@ Deno.serve(async (req: Request) => {
       console.error("[drain] claim error:", claimErr.message);
       break;
     }
-    if (!job) break; // no more pending jobs
+    if (!job) break; // no more claimable jobs
 
     claimed++;
     const jobId      = (job as any).job_id      as string;
     const deliveryId = (job as any).delivery_id as string;
 
+    // FPD-007: send-delivery-notification is the SINGLE writer that actually sends
+    // the claimed ('sending') job and marks its terminal state (sent/failed/
+    // uncertain) based on the real provider outcome. The drain worker never marks
+    // 'sent' itself. It only marks 'uncertain' if it cannot get a definitive
+    // response (so the claimed job is not left stuck — recover handles the rest).
     try {
-      // Forward to existing send-delivery-notification function.
       const res = await fetch(`${supabaseUrl}/functions/v1/send-delivery-notification`, {
         method: "POST",
         headers: {
           "Content-Type":  "application/json",
           "Authorization": `Bearer ${Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")}`,
         },
-        body: JSON.stringify({ delivery_id: deliveryId, job_id: jobId }),
+        body: JSON.stringify({ job_id: jobId, delivery_id: deliveryId }),
       });
 
       if (res.ok) {
-        const result = await res.json() as { provider_ref?: string };
-        await supabase.rpc("mark_notification_job", {
-          p_job_id:      jobId,
-          p_status:      "sent",
-          p_provider_ref: result.provider_ref ?? null,
-        });
-        sent++;
-      } else if (res.status >= 400 && res.status < 500) {
-        // Confirmed provider failure — mark failed; will not retry automatically.
-        await supabase.rpc("mark_notification_job", {
-          p_job_id:      jobId,
-          p_status:      "failed",
-          p_provider_ref: null,
-        });
-        failed++;
+        const result = await res.json() as { processed?: number };
+        sent += Number(result?.processed ?? 0);
+        // Any non-processed outcome was already marked failed/uncertain by the sender.
       } else {
-        // Server-side uncertain outcome (5xx) — mark uncertain for Admin review.
+        // No definitive outcome from the sender — mark uncertain (we hold the claim).
         await supabase.rpc("mark_notification_job", {
-          p_job_id:      jobId,
-          p_status:      "uncertain",
-          p_provider_ref: null,
+          p_job_id: jobId, p_status: "uncertain", p_provider_ref: null,
         });
         uncertain++;
       }
     } catch (e) {
-      // Network failure — mark uncertain; recover_stuck_notification_jobs can retry.
       console.error(`[drain] job ${jobId} network error:`, e);
       await supabase.rpc("mark_notification_job", {
-        p_job_id:      jobId,
-        p_status:      "uncertain",
-        p_provider_ref: null,
+        p_job_id: jobId, p_status: "uncertain", p_provider_ref: null,
       }).catch(() => {});
       uncertain++;
     }
   }
 
-  console.log(`[drain-notification-jobs] claimed=${claimed} sent=${sent} failed=${failed} uncertain=${uncertain}`);
-  return json({ claimed, sent, failed, uncertain });
+  console.log(`[drain-notification-jobs] claimed=${claimed} sent=${sent} uncertain=${uncertain}`);
+  return json({ claimed, sent, uncertain });
 });
