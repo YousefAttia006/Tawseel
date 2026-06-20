@@ -394,18 +394,21 @@ export default function TrackDelivery() {
   };
 
 
+  // Server-authoritative: the RPC owns the timestamp, authorization check, and audit event.
+  // 'no_response' is only written by expire_store_arrival_responses (server timeout worker);
+  // the client requests a state refresh instead of writing it directly.
   const recordStoreResponse = async (response: 'arrived' | 'not_arrived' | 'order_not_ready' | 'no_response') => {
     if (!delivery || !user) return;
-    const now = new Date().toISOString();
-    const updates: Record<string, unknown> = { store_response: response, store_response_at: now };
-    if (response === 'order_not_ready') updates.store_delay_started_at = now;
-    await supabase.from('deliveries').update(updates).eq('id', delivery.id);
-    await supabase.rpc('append_delivery_event', {
+    if (response === 'no_response') {
+      // On timeout the client refreshes state — the server timeout worker writes 'no_response'.
+      setStoreResponseSent(true);
+      return;
+    }
+    const { error } = await supabase.rpc('record_store_arrival_response', {
       p_delivery_id: delivery.id,
-      p_event_type: `store_response_${response}`,
-      p_payload: {},
+      p_response: response,
     });
-    setStoreResponseSent(true);
+    if (!error) setStoreResponseSent(true);
   };
 
   // Reason codes — serious=true creates an Admin incident; store_fault=true means
