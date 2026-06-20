@@ -1,0 +1,91 @@
+-- =============================================================================
+-- Migration: Baseline blocker report (Group 11 / TA-001)
+-- Version  : 20260620320000
+--
+-- TA-001 is a confirmed release blocker.
+--
+-- STATUS: AUTHORITATIVE BASELINE NOT AVAILABLE LOCALLY
+-- This migration documents the gap and the safe steps required.
+-- DO NOT claim db reset reproducibility until the steps below are complete.
+--
+-- ROOT CAUSE:
+--   The earliest local migration (20260426141934) references tables that are
+--   NOT created in any local migration file:
+--     * driver_profiles   (has policies and is SELECT'd)
+--     * user_roles        (has policies, references app_role enum)
+--     * notifications     (has policies being dropped)
+--     * deliveries        (referenced by every subsequent migration)
+--     * app_role          (custom enum type)
+--     * has_role()        (custom function)
+--   These were created directly on the remote Supabase project and never
+--   converted to local migration files.
+--
+-- WHAT MUST NOT BE DONE:
+--   * Do NOT fabricate CREATE TABLE statements from guesses or memory.
+--   * Do NOT export table data (contains customer PII).
+--   * Do NOT modify the remote database.
+--   * Do NOT print credentials.
+--
+-- SAFE AUTHORITATIVE EXPORT STEP (to be performed by Attia):
+--
+--   Option A — schema-only pg_dump (recommended):
+--     pg_dump \
+--       --schema-only \
+--       --no-owner \
+--       --no-acl \
+--       --table=public.deliveries \
+--       --table=public.driver_profiles \
+--       --table=public.user_roles \
+--       --table=public.notifications \
+--       --table=public.store_profiles \
+--       --table=public.order_status_history \
+--       --table=public.delivery_pricing \
+--       --table=public.delivery_zones \
+--       --table=public.delivery_quotes \
+--       --table=public.delivery_otps \
+--       --table=public.payment_intents \
+--       --table=public.driver_balance_transactions \
+--       --table=public.store_credit_ledger \
+--       "$DATABASE_URL" \
+--       > supabase/migrations/00000000000000_baseline_schema.sql
+--
+--   Then inspect the file for:
+--     * Secrets or credentials — remove any that appear.
+--     * Table data (COPY statements) — remove all of them.
+--     * Correct object order (types before tables, tables before constraints).
+--
+--   After review, rename to a timestamp before the earliest local migration
+--   and run: npx supabase db reset
+--
+--   Option B — Supabase CLI dump (requires linked project):
+--     npx supabase db dump --schema public --file supabase/migrations/00000000000000_baseline_schema.sql
+--     (same post-processing review required)
+--
+-- OBJECTS CONFIRMED MISSING FROM LOCAL MIGRATIONS:
+--   [ ] app_role ENUM (store | driver | admin)
+--   [ ] has_role(uuid, app_role) function
+--   [ ] public.deliveries table
+--   [ ] public.driver_profiles table
+--   [ ] public.store_profiles table
+--   [ ] public.user_roles table
+--   [ ] public.notifications table
+--   [ ] public.order_status_history table
+--   [ ] public.delivery_pricing table
+--   [ ] public.delivery_zones table
+--   [ ] public.delivery_quotes table
+--   [ ] public.delivery_otps table
+--   [ ] public.payment_intents table
+--   [ ] public.driver_balance_transactions table
+--   [ ] public.store_credit_ledger table
+--   [ ] public.admin_broadcasts table (referenced by dispatch-broadcasts)
+--
+-- UNTIL THIS IS RESOLVED:
+--   * npx supabase db reset will fail.
+--   * New developers cannot set up a local environment.
+--   * CI migration testing is not possible.
+--
+-- =============================================================================
+
+-- This file is intentionally a comment-only placeholder.
+-- Running it on an existing database with all tables present is a no-op.
+DO $$ BEGIN RAISE NOTICE 'TA-001: Baseline blocker acknowledged. See migration comments for resolution steps.'; END $$;
