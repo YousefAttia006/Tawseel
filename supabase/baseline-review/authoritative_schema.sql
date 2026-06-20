@@ -523,60 +523,94 @@ $$;
 -- 20260620330000_credit_refund_rpc_local.sql (REVOKE from PUBLIC).
 
 -- ── 9. RLS policies (foundational tables) ────────────────────────────────────
+-- PostgreSQL does not support CREATE POLICY IF NOT EXISTS.
+-- Pattern: DROP IF EXISTS then CREATE — idempotent and safe on fresh DB.
 
 -- profiles
-CREATE POLICY IF NOT EXISTS "Users can read own profile"   ON public.profiles FOR SELECT USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Users can insert own profile" ON public.profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Users can update own profile" ON public.profiles FOR UPDATE USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Admins can read all profiles" ON public.profiles FOR SELECT USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Users can read own profile"   ON public.profiles;
+DROP POLICY IF EXISTS "Users can insert own profile" ON public.profiles;
+DROP POLICY IF EXISTS "Users can update own profile" ON public.profiles;
+DROP POLICY IF EXISTS "Admins can read all profiles" ON public.profiles;
+CREATE POLICY "Users can read own profile"   ON public.profiles FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Users can insert own profile" ON public.profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users can update own profile" ON public.profiles FOR UPDATE USING (auth.uid() = user_id);
+CREATE POLICY "Admins can read all profiles" ON public.profiles FOR SELECT USING (has_role(auth.uid(), 'admin'));
 
 -- user_roles
-CREATE POLICY IF NOT EXISTS "Users can read own roles"          ON public.user_roles FOR SELECT USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Users can insert own non-admin role" ON public.user_roles FOR INSERT WITH CHECK (auth.uid() = user_id AND role IN ('store','driver'));
-CREATE POLICY IF NOT EXISTS "Admins can manage all roles"       ON public.user_roles FOR ALL USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Users can read own roles"            ON public.user_roles;
+DROP POLICY IF EXISTS "Users can insert own non-admin role" ON public.user_roles;
+DROP POLICY IF EXISTS "Admins can manage all roles"         ON public.user_roles;
+CREATE POLICY "Users can read own roles"            ON public.user_roles FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Users can insert own non-admin role" ON public.user_roles FOR INSERT WITH CHECK (auth.uid() = user_id AND role IN ('store','driver'));
+CREATE POLICY "Admins can manage all roles"         ON public.user_roles FOR ALL USING (has_role(auth.uid(), 'admin'));
 
 -- store_profiles
-CREATE POLICY IF NOT EXISTS "Store users can read own store"   ON public.store_profiles FOR SELECT USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Store users can insert own store" ON public.store_profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Store users can update own store" ON public.store_profiles FOR UPDATE USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Admins can read all stores"       ON public.store_profiles FOR SELECT USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Store users can read own store"   ON public.store_profiles;
+DROP POLICY IF EXISTS "Store users can insert own store" ON public.store_profiles;
+DROP POLICY IF EXISTS "Store users can update own store" ON public.store_profiles;
+DROP POLICY IF EXISTS "Admins can read all stores"       ON public.store_profiles;
+CREATE POLICY "Store users can read own store"   ON public.store_profiles FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Store users can insert own store" ON public.store_profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Store users can update own store" ON public.store_profiles FOR UPDATE USING (auth.uid() = user_id);
+CREATE POLICY "Admins can read all stores"       ON public.store_profiles FOR SELECT USING (has_role(auth.uid(), 'admin'));
 
 -- driver_profiles
-CREATE POLICY IF NOT EXISTS "Drivers can read own profile"   ON public.driver_profiles FOR SELECT USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Drivers can insert own profile" ON public.driver_profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Drivers can update own profile" ON public.driver_profiles FOR UPDATE USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Admins can manage all drivers"  ON public.driver_profiles FOR ALL USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Drivers can read own profile"   ON public.driver_profiles;
+DROP POLICY IF EXISTS "Drivers can insert own profile" ON public.driver_profiles;
+DROP POLICY IF EXISTS "Drivers can update own profile" ON public.driver_profiles;
+DROP POLICY IF EXISTS "Admins can manage all drivers"  ON public.driver_profiles;
+CREATE POLICY "Drivers can read own profile"   ON public.driver_profiles FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Drivers can insert own profile" ON public.driver_profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Drivers can update own profile" ON public.driver_profiles FOR UPDATE USING (auth.uid() = user_id);
+CREATE POLICY "Admins can manage all drivers"  ON public.driver_profiles FOR ALL USING (has_role(auth.uid(), 'admin'));
 
 -- deliveries
-CREATE POLICY IF NOT EXISTS "Store users can read own deliveries"    ON public.deliveries FOR SELECT USING (auth.uid() = store_user_id);
-CREATE POLICY IF NOT EXISTS "Store users can create deliveries"      ON public.deliveries FOR INSERT WITH CHECK (auth.uid() = store_user_id);
-CREATE POLICY IF NOT EXISTS "Stores can update own pending deliveries" ON public.deliveries FOR UPDATE USING (auth.uid() = store_user_id);
-CREATE POLICY IF NOT EXISTS "Drivers can read assigned deliveries"   ON public.deliveries FOR SELECT USING (auth.uid() = driver_user_id);
-CREATE POLICY IF NOT EXISTS "Drivers can see pending deliveries"     ON public.deliveries FOR SELECT USING (status = 'finding_driver' AND has_role(auth.uid(), 'driver'));
-CREATE POLICY IF NOT EXISTS "Drivers can update assigned deliveries" ON public.deliveries FOR UPDATE USING (auth.uid() = driver_user_id);
-CREATE POLICY IF NOT EXISTS "Admins can manage all deliveries"       ON public.deliveries FOR ALL USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Store users can read own deliveries"      ON public.deliveries;
+DROP POLICY IF EXISTS "Store users can create deliveries"        ON public.deliveries;
+DROP POLICY IF EXISTS "Stores can update own pending deliveries" ON public.deliveries;
+DROP POLICY IF EXISTS "Drivers can read assigned deliveries"     ON public.deliveries;
+DROP POLICY IF EXISTS "Drivers can see pending deliveries"       ON public.deliveries;
+DROP POLICY IF EXISTS "Drivers can update assigned deliveries"   ON public.deliveries;
+DROP POLICY IF EXISTS "Admins can manage all deliveries"         ON public.deliveries;
+CREATE POLICY "Store users can read own deliveries"      ON public.deliveries FOR SELECT USING (auth.uid() = store_user_id);
+CREATE POLICY "Store users can create deliveries"        ON public.deliveries FOR INSERT WITH CHECK (auth.uid() = store_user_id);
+CREATE POLICY "Stores can update own pending deliveries" ON public.deliveries FOR UPDATE USING (auth.uid() = store_user_id);
+CREATE POLICY "Drivers can read assigned deliveries"     ON public.deliveries FOR SELECT USING (auth.uid() = driver_user_id);
+CREATE POLICY "Drivers can see pending deliveries"       ON public.deliveries FOR SELECT USING (status = 'finding_driver' AND has_role(auth.uid(), 'driver'));
+CREATE POLICY "Drivers can update assigned deliveries"   ON public.deliveries FOR UPDATE USING (auth.uid() = driver_user_id);
+CREATE POLICY "Admins can manage all deliveries"         ON public.deliveries FOR ALL USING (has_role(auth.uid(), 'admin'));
 
 -- delivery_events
-CREATE POLICY IF NOT EXISTS "Participants can read delivery events" ON public.delivery_events FOR SELECT TO authenticated
+DROP POLICY IF EXISTS "Participants can read delivery events" ON public.delivery_events;
+DROP POLICY IF EXISTS "Admins manage delivery events"        ON public.delivery_events;
+CREATE POLICY "Participants can read delivery events" ON public.delivery_events FOR SELECT TO authenticated
   USING (EXISTS (SELECT 1 FROM public.deliveries d WHERE d.id = delivery_events.delivery_id AND (d.store_user_id = auth.uid() OR d.driver_user_id = auth.uid())));
-CREATE POLICY IF NOT EXISTS "Admins manage delivery events" ON public.delivery_events FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
+CREATE POLICY "Admins manage delivery events" ON public.delivery_events FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
 
 -- notifications
-CREATE POLICY IF NOT EXISTS "Users can read own notifications"   ON public.notifications FOR SELECT TO authenticated USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Users can update own notifications" ON public.notifications FOR UPDATE TO authenticated USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Admins can manage all notifications" ON public.notifications FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Users can read own notifications"    ON public.notifications;
+DROP POLICY IF EXISTS "Users can update own notifications"  ON public.notifications;
+DROP POLICY IF EXISTS "Admins can manage all notifications" ON public.notifications;
+CREATE POLICY "Users can read own notifications"    ON public.notifications FOR SELECT TO authenticated USING (auth.uid() = user_id);
+CREATE POLICY "Users can update own notifications"  ON public.notifications FOR UPDATE TO authenticated USING (auth.uid() = user_id);
+CREATE POLICY "Admins can manage all notifications" ON public.notifications FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
 
 -- order_status_history
-CREATE POLICY IF NOT EXISTS "Delivery participants can read status history" ON public.order_status_history FOR SELECT TO authenticated
+DROP POLICY IF EXISTS "Delivery participants can read status history" ON public.order_status_history;
+CREATE POLICY "Delivery participants can read status history" ON public.order_status_history FOR SELECT TO authenticated
   USING (EXISTS (SELECT 1 FROM public.deliveries d WHERE d.id = order_status_history.delivery_id AND (d.store_user_id = auth.uid() OR d.driver_user_id = auth.uid())) OR has_role(auth.uid(), 'admin'));
 
 -- store_credit_ledger
-CREATE POLICY IF NOT EXISTS "Stores can read own ledger"        ON public.store_credit_ledger FOR SELECT USING (auth.uid() = store_user_id);
-CREATE POLICY IF NOT EXISTS "Admins can read all ledger entries" ON public.store_credit_ledger FOR SELECT USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Stores can read own ledger"        ON public.store_credit_ledger;
+DROP POLICY IF EXISTS "Admins can read all ledger entries" ON public.store_credit_ledger;
+CREATE POLICY "Stores can read own ledger"        ON public.store_credit_ledger FOR SELECT USING (auth.uid() = store_user_id);
+CREATE POLICY "Admins can read all ledger entries" ON public.store_credit_ledger FOR SELECT USING (has_role(auth.uid(), 'admin'));
 
 -- rider_earnings_review
-CREATE POLICY IF NOT EXISTS "Riders can read own earnings reviews" ON public.rider_earnings_review FOR SELECT TO authenticated USING (driver_user_id = auth.uid());
-CREATE POLICY IF NOT EXISTS "Admins manage earnings reviews"       ON public.rider_earnings_review FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Riders can read own earnings reviews" ON public.rider_earnings_review;
+DROP POLICY IF EXISTS "Admins manage earnings reviews"       ON public.rider_earnings_review;
+CREATE POLICY "Riders can read own earnings reviews" ON public.rider_earnings_review FOR SELECT TO authenticated USING (driver_user_id = auth.uid());
+CREATE POLICY "Admins manage earnings reviews"       ON public.rider_earnings_review FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
 
 -- ── 10. Indexes ───────────────────────────────────────────────────────────────
 
