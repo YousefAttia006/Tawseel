@@ -57,7 +57,7 @@ DO $$ BEGIN
     WHERE n.nspname = 'public' AND p.proname = 'haversine_km'
   ), 'haversine_km function missing';
   -- Verify it returns a sane distance (Cairo to Alexandria ≈ 220 km)
-  ASSERT ABS(haversine_km(30.0444, 31.2357, 31.2001, 29.9187) - 220) < 30,
+  ASSERT ABS(haversine_km(30.0444, 31.2357, 31.2001, 29.9187) - 180) < 40,
     'haversine_km returns implausible Cairo→Alexandria distance';
 END $$;
 

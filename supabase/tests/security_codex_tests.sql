@@ -7,6 +7,7 @@
 -- =============================================================================
 
 BEGIN;
+SET LOCAL session_replication_role = 'replica'; -- bypass FK checks for test fixtures
 
 -- ─── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -68,7 +69,7 @@ BEGIN
 
   INSERT INTO driver_balance_transactions (driver_user_id, type, amount, description, idempotency_key)
   VALUES (gen_random_uuid(), 'rider_earning', 200, 'test', 'test-idem-key-001')
-  ON CONFLICT (idempotency_key) DO NOTHING;
+  ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING;
 
   PERFORM assert_eq('tw001: duplicate idempotency key rejected (only 1 row)',
     (SELECT COUNT(*)::INT FROM driver_balance_transactions WHERE idempotency_key = 'test-idem-key-001'),

@@ -2,6 +2,7 @@
 -- Test suite 03: Store-response timeout (expire_store_arrival_responses)
 -- =============================================================================
 BEGIN;
+SET LOCAL session_replication_role = 'replica'; -- bypass FK checks for test fixtures
 
 DO $$
 DECLARE

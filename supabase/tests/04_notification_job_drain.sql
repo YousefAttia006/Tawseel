@@ -2,6 +2,7 @@
 -- Test suite 04: Notification job claiming and drain idempotency
 -- =============================================================================
 BEGIN;
+SET LOCAL session_replication_role = 'replica'; -- bypass FK checks for test fixtures
 
 DO $$
 DECLARE
@@ -49,6 +50,9 @@ BEGIN
     'T03: mark_notification_job must set status sent';
 
   -- T04: drain_pending_notification_jobs claims remaining pending jobs
+  -- Backdate so jobs appear >30s old (drain skips brand-new jobs)
+  UPDATE public.notification_jobs SET created_at = now() - interval '60 seconds' WHERE status = 'pending';
+
   DECLARE v_drain_count integer;
   BEGIN
     v_drain_count := public.drain_pending_notification_jobs(10);

@@ -2,6 +2,7 @@
 -- Test suite 06: OTP wrong-state guard and pre-OTP customer privacy
 -- =============================================================================
 BEGIN;
+SET LOCAL session_replication_role = 'replica'; -- bypass FK checks for test fixtures
 
 DO $$
 DECLARE

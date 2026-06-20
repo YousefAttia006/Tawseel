@@ -3,6 +3,7 @@
 -- Requires migrations through 20260620190000. All changes rolled back.
 -- =============================================================================
 BEGIN;
+SET LOCAL session_replication_role = 'replica'; -- bypass FK checks for test fixtures
 
 DO $$
 BEGIN

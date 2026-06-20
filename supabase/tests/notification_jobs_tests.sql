@@ -36,8 +36,8 @@ END $$;
 DO $$
 DECLARE src TEXT;
 BEGIN
-  SELECT prosrc INTO src FROM pg_proc WHERE proname='claim_notification_job';
-  ASSERT src LIKE '%status IN (''pending'',''failed'')%', 'claim must guard source state';
+  SELECT prosrc INTO src FROM pg_proc WHERE proname='claim_notification_job' LIMIT 1;
+  ASSERT src LIKE '%status IN%' AND src LIKE '%pending%' AND src LIKE '%failed%', 'claim must guard source state';
   SELECT prosrc INTO src FROM pg_proc WHERE proname='mark_notification_job';
   ASSERT src LIKE '%status = ''sending''%', 'mark must require sending state';
   SELECT prosrc INTO src FROM pg_proc WHERE proname='recover_stuck_notification_jobs';

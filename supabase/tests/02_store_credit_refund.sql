@@ -2,6 +2,7 @@
 -- Test suite 02: apply_store_credit_refund idempotency and authorization
 -- =============================================================================
 BEGIN;
+SET LOCAL session_replication_role = 'replica'; -- bypass FK checks for test fixtures
 
 -- Create test fixtures inside this transaction (rolled back at end).
 DO $$

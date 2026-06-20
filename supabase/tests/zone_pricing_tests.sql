@@ -9,6 +9,7 @@
 -- =============================================================================
 
 BEGIN;
+SET LOCAL session_replication_role = 'replica'; -- bypass FK checks for test fixtures
 
 -- ─── Test helpers ─────────────────────────────────────────────────────────────
 
@@ -144,7 +145,7 @@ $$;
 DO $$
 DECLARE
   v_zone_id UUID;
-  v_quote   JSON;
+  v_price   NUMERIC;
   v_user_id UUID;
   -- Cairo bounding box (approximate): lat 29.9-30.2, lng 31.1-31.4
   cairo_poly JSONB := '[[[29.9,31.1],[29.9,31.4],[30.2,31.4],[30.2,31.1]]]';
@@ -160,13 +161,13 @@ BEGIN
   -- We test the function logic but skip the auth guard here.
 
   -- Test: point inside zone (Cairo centre ~30.06, 31.23)
-  v_quote := lookup_zone_price_from_jsonb(cairo_ranges, 3.0);
+  v_price := lookup_zone_price_from_jsonb(cairo_ranges, 3.0);
   PERFORM assert_eq('zone_price: 3km in Cairo zone returns 120 EGP',
-    v_quote, 120::NUMERIC);
+    v_price, 120::NUMERIC);
 
-  v_quote := lookup_zone_price_from_jsonb(cairo_ranges, 7.0);
+  v_price := lookup_zone_price_from_jsonb(cairo_ranges, 7.0);
   PERFORM assert_eq('zone_price: 7km in Cairo zone returns 180 EGP',
-    v_quote, 180::NUMERIC);
+    v_price, 180::NUMERIC);
 
   -- Test: point_in_zone_jsonb with realistic Cairo bounding box
   PERFORM assert_true('zone_pip: Cairo centre is inside test zone',
