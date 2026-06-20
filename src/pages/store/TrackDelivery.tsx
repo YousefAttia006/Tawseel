@@ -207,8 +207,8 @@ export default function TrackDelivery() {
   const [responseCountdown, setResponseCountdown] = useState<number | null>(null);
 
   // 2-minute Store response window — starts when driver marks arriving_pickup.
-  // Auto-defaults to 'arrived' if no response. Window is server-authoritative
-  // (pickup_grace_deadline column) but the countdown here is for user guidance.
+  // Records 'no_response' if Store does not tap a button. This is distinct from
+  // 'arrived' (Store confirmed) and preserves audit clarity for disputes.
   useEffect(() => {
     if (!delivery || !user) return;
     if (delivery.status !== 'arriving_pickup' || delivery.store_response || storeResponseSent) {
@@ -222,14 +222,14 @@ export default function TrackDelivery() {
     const remaining = Math.max(0, WINDOW_S - startedAt);
     setResponseCountdown(remaining);
     if (remaining === 0) {
-      recordStoreResponse('arrived');
+      recordStoreResponse('no_response');
       return;
     }
     const tick = setInterval(() => {
       setResponseCountdown(prev => {
         if (prev === null || prev <= 1) {
           clearInterval(tick);
-          recordStoreResponse('arrived');
+          recordStoreResponse('no_response');
           return 0;
         }
         return prev - 1;
@@ -394,7 +394,7 @@ export default function TrackDelivery() {
   };
 
 
-  const recordStoreResponse = async (response: 'arrived' | 'not_arrived' | 'order_not_ready') => {
+  const recordStoreResponse = async (response: 'arrived' | 'not_arrived' | 'order_not_ready' | 'no_response') => {
     if (!delivery || !user) return;
     const now = new Date().toISOString();
     const updates: Record<string, unknown> = { store_response: response, store_response_at: now };
@@ -730,8 +730,8 @@ export default function TrackDelivery() {
                   {responseCountdown !== null && responseCountdown > 0 && (
                     <p className="text-xs text-muted-foreground">
                       {lang === 'ar'
-                        ? `سيُسجَّل "وصل" تلقائياً خلال ${Math.floor(responseCountdown / 60)}:${String(responseCountdown % 60).padStart(2, '0')}`
-                        : `Auto-confirms "arrived" in ${Math.floor(responseCountdown / 60)}:${String(responseCountdown % 60).padStart(2, '0')}`}
+                        ? `سيُسجَّل "لا استجابة" تلقائياً خلال ${Math.floor(responseCountdown / 60)}:${String(responseCountdown % 60).padStart(2, '0')}`
+                        : `Auto-records "no response" in ${Math.floor(responseCountdown / 60)}:${String(responseCountdown % 60).padStart(2, '0')}`}
                     </p>
                   )}
                 </div>
