@@ -63,7 +63,7 @@ Deno.serve(async (req: Request) => {
       card_amount: number; payment_intent_id: string | null;
     };
 
-    // Retry of an already-finished checkout → return the prior outcome unchanged.
+    // Retry of an already-finished credit checkout → return the prior outcome.
     if (attempt.status === "paid_by_credit") {
       return json({ success: true, idempotent: true, method: "store_credit",
         delivery_id: attempt.delivery_id, credit_applied: attempt.credit_applied, card_amount: 0 });
@@ -135,17 +135,58 @@ Deno.serve(async (req: Request) => {
         store_total: storeTotal, credit_applied: plan.creditApplied, card_amount: 0 });
     }
 
-    // ── Branch: partial credit — deduct once (idempotent), then card for remainder ─
+    // ── Card branch (no_credit full total, or partial remainder) ──────────────
+    // FPD-005: atomically claim card-intent creation so one idempotency key yields
+    // exactly one Paymob intention. Retries return the SAME stored intention.
+    const methodLabel = plan.branch === "partial_credit" ? "credit_plus_card" : "card";
+    const { data: claimData, error: claimErr } = await supabase.rpc("claim_checkout_card_intent", {
+      p_attempt_id: attempt.attempt_id,
+    });
+    if (claimErr) return json({ error: "checkout_claim_failed" }, 500);
+    const claim = claimData as {
+      action: string; status?: string; delivery_id?: string; payment_intent_id?: string;
+      branch?: string; store_total_amount?: number; credit_applied?: number; card_amount?: number;
+      client_secret?: string; checkout_url?: string; public_key?: string;
+    };
+
+    if (claim.action === "return_existing") {
+      // Same key already has a live intention — return it unchanged (no 2nd intent).
+      return json({
+        success: true, idempotent: true,
+        method: claim.branch === "partial_credit" ? "credit_plus_card" : "card",
+        delivery_id: claim.delivery_id, store_total: claim.store_total_amount,
+        credit_applied: claim.credit_applied, card_amount: claim.card_amount,
+        intent_id: claim.payment_intent_id, checkout_url: claim.checkout_url,
+        client_secret: claim.client_secret, public_key: claim.public_key,
+      });
+    }
+    if (claim.action === "terminal") {
+      return json({ error: "checkout_already_finalized", status: claim.status,
+        delivery_id: claim.delivery_id }, 409);
+    }
+    if (claim.action === "in_progress") {
+      // Another concurrent request is creating the intention — retry shortly.
+      return json({ error: "checkout_in_progress", retry: true }, 409);
+    }
+    if (claim.action !== "create") {
+      return json({ error: "checkout_claim_unexpected", action: claim.action }, 500);
+    }
+
+    // We hold the claim (status = creating_intent). Deduct partial credit once.
     if (plan.branch === "partial_credit") {
       const { data: ded, error: dedErr } = await supabase.rpc("deduct_store_credit_for_card_charge", {
         p_user_id: user.id, p_amount: plan.creditApplied,
         p_delivery_id: deliveryId, p_idempotency_key: `${idempotency_key}-credit`,
       });
       const dr = ded as { error?: string } | null;
-      if (dedErr || dr?.error) return json({ error: dr?.error || dedErr?.message || "credit_deduct_failed" }, 400);
+      if (dedErr || dr?.error) {
+        await supabase.rpc("release_checkout_card_intent", {
+          p_attempt_id: attempt.attempt_id, p_status: "started",
+        });
+        return json({ error: dr?.error || dedErr?.message || "credit_deduct_failed" }, 400);
+      }
     }
 
-    // ── Card portion (no_credit full total, or partial remainder) ──────────────
     const cardAmountCents = Math.round(plan.cardAmount * 100);
     let intent;
     try {
@@ -153,31 +194,40 @@ Deno.serve(async (req: Request) => {
         userId: user.id, deliveryId, amountCents: cardAmountCents, native, returnTo: return_to,
       });
     } catch (e) {
-      // Intention creation failed — compensate the credit exactly once (idempotent).
+      // Intention creation failed. Compensate partial credit once (idempotent) and
+      // mark the attempt compensated; no-credit attempts release back to 'started'.
       if (plan.branch === "partial_credit") {
-        await supabase.rpc("apply_store_credit_refund", {
+        const { data: refund } = await supabase.rpc("apply_store_credit_refund", {
           p_delivery_id: deliveryId, p_amount: plan.creditApplied,
           p_idempotency_key: `${idempotency_key}-compensate`,
           p_notes: "Checkout: Paymob setup failed — credit returned",
         });
-        await supabase.rpc("finalize_checkout_attempt", {
-          p_attempt_id: attempt.attempt_id, p_delivery_id: deliveryId, p_branch: plan.branch,
-          p_store_total: storeTotal, p_credit_applied: 0, p_card_amount: plan.cardAmount,
-          p_payment_intent: null, p_status: "compensated",
+        // FPD-006: only treat refund as done when success === true; else flag review.
+        const refundOk = (refund as { success?: boolean } | null)?.success === true;
+        await supabase.rpc("release_checkout_card_intent", {
+          p_attempt_id: attempt.attempt_id,
+          p_status: refundOk ? "compensated" : "requires_review",
+        });
+      } else {
+        await supabase.rpc("release_checkout_card_intent", {
+          p_attempt_id: attempt.attempt_id, p_status: "started",
         });
       }
       return json({ error: `payment_setup_failed: ${(e as Error).message}` }, 402);
     }
 
-    await supabase.rpc("finalize_checkout_attempt", {
+    // Persist the issued intention and move to card_pending (idempotent retry source).
+    await supabase.rpc("record_checkout_card_intent", {
       p_attempt_id: attempt.attempt_id, p_delivery_id: deliveryId, p_branch: plan.branch,
       p_store_total: storeTotal, p_credit_applied: plan.creditApplied, p_card_amount: plan.cardAmount,
-      p_payment_intent: intent.intentId, p_status: "card_pending",
+      p_payment_intent: intent.intentId,
+      p_client_secret: intent.clientSecret, p_checkout_url: intent.checkoutUrl,
+      p_public_key: intent.publicKey,
     });
 
     // Webhook (process_paymob_payment) activates the delivery on card success.
     return json({
-      success: true, method: plan.branch === "partial_credit" ? "credit_plus_card" : "card",
+      success: true, method: methodLabel,
       delivery_id: deliveryId, store_total: storeTotal,
       credit_applied: plan.creditApplied, card_amount: plan.cardAmount,
       intent_id: intent.intentId, checkout_url: intent.checkoutUrl,
