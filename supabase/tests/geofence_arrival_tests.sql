@@ -53,14 +53,28 @@ BEGIN
 END $$;
 
 -- RLS blocks direct driver writes of geofenced states -------------------------
+-- FPD-004 strengthened this: the broad "Drivers can update assigned deliveries"
+-- policy was REMOVED entirely, so a driver cannot directly UPDATE deliveries at
+-- all (lifecycle writes go through SECURITY DEFINER RPCs). Verify the broad
+-- store/driver UPDATE policies are gone and only the admin policy remains.
 DO $$
-DECLARE qual TEXT;
+DECLARE v_update_policies INT;
 BEGIN
-  SELECT with_check INTO qual FROM pg_policies
-  WHERE tablename='deliveries' AND policyname='Drivers can update assigned deliveries';
-  ASSERT qual LIKE '%arriving_pickup%', 'RLS must block direct arriving_pickup';
-  ASSERT qual LIKE '%en_route%',        'RLS must block direct en_route';
-  ASSERT qual LIKE '%delivered%',       'RLS must block direct delivered';
+  ASSERT NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE tablename='deliveries' AND policyname='Drivers can update assigned deliveries'
+  ), 'FPD-004: broad driver update policy must be removed';
+
+  ASSERT NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE tablename='deliveries' AND policyname='Stores can update own pending deliveries'
+  ), 'FPD-004: broad store update policy must be removed';
+
+  SELECT count(*) INTO v_update_policies FROM pg_policies
+  WHERE tablename='deliveries' AND cmd IN ('UPDATE','ALL')
+    AND policyname <> 'Admins can manage all deliveries';
+  ASSERT v_update_policies = 0,
+    'FPD-004: no non-admin direct UPDATE policy may remain on deliveries';
 END $$;
 
 SELECT 'geofence_arrival_tests: structural assertions passed' AS result;
