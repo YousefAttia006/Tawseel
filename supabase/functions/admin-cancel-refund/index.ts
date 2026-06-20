@@ -95,19 +95,25 @@ Deno.serve(async (req: Request) => {
 
     // ── Store-credit refund (atomic, idempotent) ──────────────────────────────
     if (refundMode === "credit") {
-      const { error: creditErr } = await asAdmin.rpc("apply_store_credit_refund", {
+      const { data: creditData, error: creditErr } = await asAdmin.rpc("apply_store_credit_refund", {
         p_delivery_id: delivery_id, p_amount: amountEgp,
         p_idempotency_key: `admin-refund-credit-${intentId}`,
         p_notes: `Admin cancellation: ${reason}`,
       });
-      const finalStatus = creditErr ? "requires_review" : "credited";
+      // FPD-006: the RPC returns JSON; treat as refunded ONLY when success === true.
+      // A transport error OR an error payload (duplicate/not-found/...) => review.
+      const creditRes = creditData as { success?: boolean; error?: string } | null;
+      const creditOk = !creditErr && creditRes?.success === true;
+      const creditMsg = creditErr?.message ?? creditRes?.error ?? null;
+      const finalStatus = creditOk ? "credited" : "requires_review";
       await asAdmin.rpc("admin_complete_cancel_refund", {
         p_delivery_id: delivery_id, p_intent_id: intentId,
-        p_refund_status: finalStatus, p_error_message: creditErr?.message ?? null,
+        p_refund_status: finalStatus, p_error_message: creditMsg,
       });
       return json({
-        status: creditErr ? "requires_review" : "completed",
-        cancelled: true, refunded: !creditErr, method: "store_credit", amount_egp: amountEgp,
+        status: creditOk ? "completed" : "requires_review",
+        cancelled: true, refunded: creditOk, method: "store_credit", amount_egp: amountEgp,
+        error: creditOk ? undefined : creditMsg,
       });
     }
 

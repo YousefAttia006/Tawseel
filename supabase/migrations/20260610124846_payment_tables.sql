@@ -1,4 +1,8 @@
 -- Migration: payment_tables
 -- Remote version: 20260610124846
--- Applied via Supabase MCP in a prior session.
--- This stub tracks the migration locally. SQL was applied directly to the DB.
+-- Originally applied via Supabase MCP. The core payment tables already exist in
+-- the baseline; the one column missing locally is payment_intents.currency, which
+-- process_paymob_payment relies on. Add it idempotently for remote parity.
+ALTER TABLE public.payment_intents
+  ADD COLUMN IF NOT EXISTS currency   text        NOT NULL DEFAULT 'EGP',
+  ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();

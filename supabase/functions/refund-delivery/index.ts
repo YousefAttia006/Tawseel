@@ -134,17 +134,31 @@ Deno.serve(async (req: Request) => {
     if (mode === "credit") {
       // Credit is applied via the atomic DB function to avoid double-crediting.
       const idempotencyKey = `refund-credit-${claimed.id}`;
-      const { error: creditError } = await supabase.rpc("apply_store_credit_refund", {
+      const { data: creditData, error: creditError } = await supabase.rpc("apply_store_credit_refund", {
         p_delivery_id: delivery_id,
         p_amount: amountEgp,
         p_idempotency_key: idempotencyKey,
         p_notes: "Cancellation refund — store credit",
       });
+      // FPD-006: inspect the JSON result — only success === true means refunded.
+      const creditRes = creditData as { success?: boolean; error?: string } | null;
       if (creditError) {
-        // Roll back the processing claim so it can be retried
+        // Transport error: roll back the processing claim so it can be retried.
         await supabase.from("payment_intents").update({ refund_status: null }).eq("id", claimed.id);
-        console.error("[refund-delivery] increment_store_credit failed:", creditError);
+        console.error("[refund-delivery] apply_store_credit_refund transport error:", creditError);
         return json({ error: "Failed to apply store credit. Please try again." }, 500);
+      }
+      if (creditRes?.success !== true) {
+        // The function ran but did NOT apply credit (duplicate / not found / invalid).
+        // Do NOT mark credited — flag for manual review and preserve the reason.
+        await supabase.from("payment_intents")
+          .update({ refund_status: "requires_review" }).eq("id", claimed.id);
+        console.error("[refund-delivery] credit refund not applied:", creditRes?.error);
+        return json({
+          success: true, cancelled: true, refunded: false,
+          reason: "requires_manual_review", refund_status: "requires_review",
+          error: creditRes?.error ?? "credit_not_applied",
+        });
       }
 
       await supabase.from("payment_intents").update({
