@@ -10,12 +10,19 @@ CREATE TABLE IF NOT EXISTS public.delivery_otps (
 
 ALTER TABLE public.delivery_otps ENABLE ROW LEVEL SECURITY;
 
--- Backfill existing OTPs
-INSERT INTO public.delivery_otps (delivery_id, otp_code)
-SELECT id, otp_code
-FROM public.deliveries
-WHERE otp_code IS NOT NULL
-ON CONFLICT (delivery_id) DO NOTHING;
+-- Backfill existing OTPs (only if deliveries.otp_code column still exists)
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'deliveries' AND column_name = 'otp_code'
+  ) THEN
+    INSERT INTO public.delivery_otps (delivery_id, otp_code)
+    SELECT id, otp_code FROM public.deliveries WHERE otp_code IS NOT NULL
+    ON CONFLICT (delivery_id) DO NOTHING;
+  END IF;
+END;
+$$;
 
 -- Drop the old column so drivers cannot read it via the deliveries table
 ALTER TABLE public.deliveries DROP COLUMN IF EXISTS otp_code;

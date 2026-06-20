@@ -377,6 +377,225 @@ CREATE TABLE IF NOT EXISTS public.admin_broadcasts (
 
 ALTER TABLE public.admin_broadcasts ENABLE ROW LEVEL SECURITY;
 
+-- ── 7b. Sequences ─────────────────────────────────────────────────────────────
+
+CREATE SEQUENCE IF NOT EXISTS public.rider_id_seq START 1 INCREMENT 1;
+CREATE SEQUENCE IF NOT EXISTS public.store_id_seq  START 1 INCREMENT 1;
+CREATE SEQUENCE IF NOT EXISTS public.rate_limit_log_id_seq START 1 INCREMENT 1;
+
+-- ── 7c. Auxiliary tables (not application-entity tables) ──────────────────────
+
+CREATE TABLE IF NOT EXISTS public.rate_limit_log (
+  id           bigint       NOT NULL DEFAULT nextval('public.rate_limit_log_id_seq'),
+  user_id      uuid         NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  action       text         NOT NULL,
+  window_start timestamptz  NOT NULL DEFAULT date_trunc('minute', now()),
+  call_count   integer      NOT NULL DEFAULT 1,
+  CONSTRAINT rate_limit_log_pkey PRIMARY KEY (id),
+  CONSTRAINT rate_limit_log_user_id_action_window_start_key UNIQUE (user_id, action, window_start)
+);
+
+CREATE TABLE IF NOT EXISTS public.account_security (
+  user_id                         uuid         NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  account_type                    text         NOT NULL,
+  must_change_password            boolean      NOT NULL DEFAULT false,
+  password_reset_at               timestamptz,
+  password_reset_by               uuid,
+  password_reset_reason           text,
+  last_forced_password_change_at  timestamptz,
+  created_at                      timestamptz  NOT NULL DEFAULT now(),
+  updated_at                      timestamptz  NOT NULL DEFAULT now(),
+  CONSTRAINT account_security_pkey PRIMARY KEY (user_id)
+);
+
+-- Communication tables (remote-only, no individual migration files)
+
+CREATE TABLE IF NOT EXISTS public.conversations (
+  id                uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  participant_1     uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  participant_2     uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  delivery_id       uuid        REFERENCES public.deliveries(id) ON DELETE SET NULL,
+  last_message_text text,
+  last_message_at   timestamptz DEFAULT now(),
+  created_at        timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.direct_messages (
+  id              uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  conversation_id uuid        NOT NULL REFERENCES public.conversations(id) ON DELETE CASCADE,
+  sender_id       uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  message         text        NOT NULL,
+  is_read         boolean     NOT NULL DEFAULT false,
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.chat_messages (
+  id              uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  delivery_id     uuid        NOT NULL REFERENCES public.deliveries(id) ON DELETE CASCADE,
+  sender_user_id  uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  message         text        NOT NULL,
+  is_quick_message boolean    NOT NULL DEFAULT false,
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.driver_locations (
+  id             uuid             PRIMARY KEY DEFAULT gen_random_uuid(),
+  driver_user_id uuid             NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  delivery_id    uuid             REFERENCES public.deliveries(id) ON DELETE SET NULL,
+  lat            double precision NOT NULL,
+  lng            double precision NOT NULL,
+  recorded_at    timestamptz      NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.driver_payout_methods (
+  id                     uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  driver_user_id         uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  method                 text        NOT NULL,
+  instapay_number        text,
+  instapay_receiver_name text,
+  ewallet_number         text,
+  ewallet_receiver_name  text,
+  bank_name              text,
+  bank_account_number    text,
+  bank_receiver_name     text,
+  created_at             timestamptz NOT NULL DEFAULT now(),
+  updated_at             timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.email_otps (
+  id          uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id     uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  otp_hash    text        NOT NULL,
+  is_verified boolean     DEFAULT false,
+  expires_at  timestamptz NOT NULL,
+  created_at  timestamptz DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.phone_otps (
+  id          uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  phone       text        NOT NULL,
+  otp_hash    text        NOT NULL,
+  expires_at  timestamptz NOT NULL,
+  is_verified boolean     DEFAULT false,
+  created_at  timestamptz DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.phone_registry (
+  normalized_phone text        NOT NULL,
+  user_id          uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  account_type     text        NOT NULL,
+  created_at       timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT phone_registry_pkey PRIMARY KEY (normalized_phone)
+);
+
+CREATE TABLE IF NOT EXISTS public.push_tokens (
+  id         uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id    uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  role       text,
+  token      text,
+  platform   text,
+  is_active  boolean     DEFAULT true,
+  created_at timestamptz DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.device_tokens (
+  id         uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id    uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  token      text        NOT NULL,
+  platform   text        NOT NULL,
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.ratings (
+  id                 uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  delivery_id        uuid        NOT NULL REFERENCES public.deliveries(id) ON DELETE CASCADE,
+  store_user_id      uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  driver_user_id     uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  rating             integer     NOT NULL,
+  comment            text,
+  reason_codes       text[]      NOT NULL DEFAULT '{}',
+  is_serious_complaint boolean   NOT NULL DEFAULT false,
+  created_at         timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.reports (
+  id               uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  delivery_id      uuid        REFERENCES public.deliveries(id) ON DELETE SET NULL,
+  reporter_user_id uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  reporter_role    text        NOT NULL,
+  reason           text        NOT NULL,
+  details          text,
+  status           text        NOT NULL DEFAULT 'open',
+  admin_notes      text,
+  created_at       timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.cancellations (
+  id                  uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  delivery_id         uuid        NOT NULL REFERENCES public.deliveries(id) ON DELETE CASCADE,
+  cancelled_by        uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  cancelled_by_role   text        NOT NULL,
+  reason              text,
+  penalty_amount      numeric     DEFAULT 0,
+  penalty_to          text,
+  driver_arrived_at   timestamptz,
+  driver_wait_minutes numeric     DEFAULT 0,
+  created_at          timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.notification_campaigns (
+  id                     uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  title                  text        NOT NULL,
+  body                   text        NOT NULL,
+  image_url              text,
+  target_type            text        NOT NULL,
+  target_ids             uuid[]      DEFAULT '{}',
+  status                 text        NOT NULL DEFAULT 'draft',
+  scheduled_for          timestamptz,
+  sent_at                timestamptz,
+  sent_count             integer     DEFAULT 0,
+  is_recurring           boolean     DEFAULT false,
+  recurring_days         integer[]   DEFAULT '{}',
+  recurring_times_per_day integer    DEFAULT 1,
+  recurring_time_1       time,
+  recurring_time_2       time,
+  recurring_time_3       time,
+  recurring_until        date,
+  last_sent_at           timestamptz,
+  next_send_at           timestamptz,
+  total_sends            integer     DEFAULT 0,
+  created_by             uuid        REFERENCES auth.users(id) ON DELETE SET NULL,
+  created_at             timestamptz DEFAULT now(),
+  updated_at             timestamptz DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.payment_cards (
+  id           uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id      uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  paymob_token text        NOT NULL,
+  masked_pan   text,
+  card_type    text,
+  expiry_month text,
+  expiry_year  text,
+  is_default   boolean     NOT NULL DEFAULT true,
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.password_recovery_audit (
+  id                    uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id               uuid        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  account_type          text        NOT NULL,
+  admin_id              uuid        REFERENCES auth.users(id) ON DELETE SET NULL,
+  verification_method   text,
+  verification_results  jsonb       NOT NULL DEFAULT '{}',
+  reset_reason          text,
+  forced_change_required boolean    NOT NULL DEFAULT true,
+  sessions_revoked      boolean     NOT NULL DEFAULT false,
+  created_at            timestamptz NOT NULL DEFAULT now(),
+  completed_at          timestamptz
+);
+
 -- ── 8. Core functions ─────────────────────────────────────────────────────────
 
 -- Role-check helper (stable, security definer — used in RLS policies)
@@ -522,61 +741,459 @@ $$;
 -- Privilege tightening for apply_store_credit_refund is handled in
 -- 20260620330000_credit_refund_rpc_local.sql (REVOKE from PUBLIC).
 
+-- ── 8b. Remote-only helper functions (created on remote without a migration) ──
+
+CREATE OR REPLACE FUNCTION public.update_updated_at_column()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path TO 'public'
+AS $$ BEGIN NEW.updated_at = now(); RETURN NEW; END; $$;
+
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+BEGIN
+  INSERT INTO public.profiles (user_id, full_name, email)
+  VALUES (NEW.id, COALESCE(NEW.raw_user_meta_data->>'full_name', ''), NEW.email);
+  RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_password_change_required(uid uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+  SELECT COALESCE(
+    (SELECT must_change_password FROM public.account_security WHERE user_id = uid LIMIT 1),
+    false
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.check_rate_limit(p_action text, p_max_per_minute integer)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+DECLARE
+  v_window timestamptz := date_trunc('minute', now());
+  v_count  integer;
+BEGIN
+  IF auth.uid() IS NULL THEN RETURN false; END IF;
+  INSERT INTO public.rate_limit_log (user_id, action, window_start, call_count)
+  VALUES (auth.uid(), p_action, v_window, 1)
+  ON CONFLICT (user_id, action, window_start)
+  DO UPDATE SET call_count = rate_limit_log.call_count + 1
+  RETURNING call_count INTO v_count;
+  RETURN v_count <= p_max_per_minute;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.cleanup_rate_limit_log()
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+BEGIN
+  DELETE FROM public.rate_limit_log WHERE window_start < now() - interval '1 hour';
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.normalize_egyptian_phone(raw text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  cleaned TEXT;
+  digits  TEXT;
+BEGIN
+  IF raw IS NULL THEN RETURN NULL; END IF;
+  cleaned := regexp_replace(raw, E'[\\s\\-\\(\\)]', '', 'g');
+  IF cleaned LIKE '+%' THEN cleaned := substring(cleaned FROM 2); END IF;
+  IF cleaned LIKE '00%' THEN cleaned := substring(cleaned FROM 3); END IF;
+  digits := regexp_replace(cleaned, '[^0-9]', '', 'g');
+  IF    length(digits) = 12 AND digits LIKE '20%' THEN RETURN '+' || digits;
+  ELSIF length(digits) = 11 AND digits LIKE '0%'  THEN RETURN '+2' || digits;
+  ELSIF length(digits) = 10                        THEN RETURN '+20' || digits;
+  ELSE                                                  RETURN '+' || digits;
+  END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.next_rider_id()
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+BEGIN
+  RETURN 'RDR-' || LPAD(nextval('public.rider_id_seq')::text, 6, '0');
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.next_store_id()
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+BEGIN
+  RETURN 'STR-' || LPAD(nextval('public.store_id_seq')::text, 6, '0');
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.revoke_user_sessions(target_user_id uuid)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'auth', 'public'
+AS $$
+BEGIN
+  DELETE FROM auth.sessions WHERE user_id = target_user_id;
+END;
+$$;
+
+-- Remote-only RPC stubs (no individual migration file; referenced by later migrations)
+
+CREATE OR REPLACE FUNCTION public.spend_store_credit_and_activate_delivery(
+  p_store_user_id uuid, p_delivery_id uuid, p_idempotency_key text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+DECLARE
+  v_caller_id       uuid;
+  v_store_id        TEXT;
+  v_credit_before   NUMERIC;
+  v_credit_after    NUMERIC;
+  v_charge          NUMERIC;
+  v_delivery_status TEXT;
+  v_payment_status  TEXT;
+BEGIN
+  v_caller_id := auth.uid();
+  IF v_caller_id IS NOT NULL AND v_caller_id <> p_store_user_id THEN
+    RETURN jsonb_build_object('error', 'You can only pay for your own deliveries');
+  END IF;
+
+  IF is_password_change_required(p_store_user_id) THEN
+    RETURN jsonb_build_object('error', 'Account requires password change before financial operations');
+  END IF;
+
+  SELECT status, payment_status,
+         COALESCE(payout_amount, 0) + COALESCE(commission_amount, 0)
+  INTO v_delivery_status, v_payment_status, v_charge
+  FROM public.deliveries
+  WHERE id = p_delivery_id AND store_user_id = p_store_user_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('error', 'Delivery not found or does not belong to this store');
+  END IF;
+  IF v_payment_status <> 'unpaid' THEN
+    RETURN jsonb_build_object('error', 'Delivery has already been paid for', 'payment_status', v_payment_status);
+  END IF;
+  IF v_delivery_status <> 'pending' THEN
+    RETURN jsonb_build_object('error', 'Delivery is not in pending state', 'status', v_delivery_status);
+  END IF;
+  IF v_charge <= 0 THEN
+    RETURN jsonb_build_object('error', 'Delivery has no charge amount set');
+  END IF;
+
+  SELECT store_credit, store_id INTO v_credit_before, v_store_id
+  FROM public.store_profiles WHERE user_id = p_store_user_id FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('error', 'Store profile not found');
+  END IF;
+  IF v_credit_before < v_charge THEN
+    RETURN jsonb_build_object(
+      'error', 'Insufficient store credit',
+      'available', v_credit_before,
+      'required', v_charge
+    );
+  END IF;
+
+  v_credit_after := v_credit_before - v_charge;
+  UPDATE public.store_profiles SET store_credit = v_credit_after WHERE user_id = p_store_user_id;
+
+  INSERT INTO public.store_credit_ledger (
+    store_user_id, store_id, transaction_type,
+    amount, balance_before, balance_after,
+    related_delivery_id, idempotency_key, created_by, notes
+  ) VALUES (
+    p_store_user_id, v_store_id, 'order_payment',
+    -v_charge, v_credit_before, v_credit_after,
+    p_delivery_id, p_idempotency_key, p_store_user_id,
+    'Store-credit payment for delivery'
+  );
+
+  UPDATE public.deliveries
+  SET payment_status = 'paid', status = 'finding_driver', updated_at = now()
+  WHERE id = p_delivery_id;
+
+  RETURN jsonb_build_object('success', true, 'charge', v_charge, 'balance_after', v_credit_after);
+EXCEPTION
+  WHEN unique_violation THEN
+    RETURN jsonb_build_object('error', 'Duplicate payment: this delivery was already paid via store credit');
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.accept_delivery_atomic(p_delivery_id uuid)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+DECLARE
+  v_driver_id uuid;
+  v_active    int;
+  v_delivery  record;
+  v_driver    record;
+BEGIN
+  v_driver_id := auth.uid();
+  IF v_driver_id IS NULL THEN RETURN jsonb_build_object('error', 'Not authenticated'); END IF;
+  IF NOT has_role(v_driver_id, 'driver') THEN RETURN jsonb_build_object('error', 'Driver role required'); END IF;
+
+  SELECT approval_status, driver_status, is_online INTO v_driver
+  FROM public.driver_profiles WHERE user_id = v_driver_id;
+
+  IF NOT FOUND THEN RETURN jsonb_build_object('error', 'Driver profile not found'); END IF;
+  IF v_driver.approval_status IS DISTINCT FROM 'approved' THEN
+    RETURN jsonb_build_object('error', 'Account is not approved to accept deliveries');
+  END IF;
+  IF v_driver.is_online IS NOT TRUE THEN
+    RETURN jsonb_build_object('error', 'Driver must be online to accept deliveries');
+  END IF;
+
+  SELECT COUNT(*) INTO v_active FROM public.deliveries
+  WHERE driver_user_id = v_driver_id AND status::text NOT IN ('delivered', 'cancelled');
+  IF v_active > 0 THEN RETURN jsonb_build_object('error', 'You already have an active delivery'); END IF;
+
+  SELECT id INTO v_delivery FROM public.deliveries
+  WHERE id = p_delivery_id AND status::text = 'finding_driver' AND driver_user_id IS NULL
+  FOR UPDATE;
+  IF NOT FOUND THEN RETURN jsonb_build_object('error', 'Order not available'); END IF;
+
+  UPDATE public.deliveries
+  SET driver_user_id = v_driver_id, status = 'driver_accepted', accepted_at = now(), updated_at = now()
+  WHERE id = p_delivery_id;
+
+  UPDATE public.driver_profiles
+  SET driver_status = 'on_delivery', updated_at = now()
+  WHERE user_id = v_driver_id;
+
+  RETURN jsonb_build_object('success', true);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_adjust_store_credit(
+  p_store_user_id uuid, p_amount numeric, p_admin_id uuid,
+  p_idempotency_key text, p_notes text DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+DECLARE
+  v_caller_id     uuid;
+  v_store_id      TEXT;
+  v_credit_before NUMERIC;
+  v_credit_after  NUMERIC;
+  v_tx_type       TEXT;
+BEGIN
+  v_caller_id := auth.uid();
+  IF v_caller_id IS NULL THEN RETURN jsonb_build_object('error', 'Not authenticated'); END IF;
+  IF NOT public.has_role(v_caller_id, 'admin') THEN RETURN jsonb_build_object('error', 'Admin role required'); END IF;
+  IF p_amount = 0 THEN RETURN jsonb_build_object('error', 'Adjustment amount must be non-zero'); END IF;
+
+  SELECT store_credit, store_id INTO v_credit_before, v_store_id
+  FROM public.store_profiles WHERE user_id = p_store_user_id FOR UPDATE;
+
+  IF NOT FOUND THEN RETURN jsonb_build_object('error', 'Store not found'); END IF;
+
+  v_credit_after := v_credit_before + p_amount;
+  IF v_credit_after < 0 THEN
+    RETURN jsonb_build_object('error', 'Debit would result in negative balance',
+      'current_balance', v_credit_before, 'requested_debit', ABS(p_amount));
+  END IF;
+
+  v_tx_type := CASE WHEN p_amount > 0 THEN 'admin_adjustment_credit' ELSE 'admin_adjustment_debit' END;
+  UPDATE public.store_profiles SET store_credit = v_credit_after WHERE user_id = p_store_user_id;
+
+  INSERT INTO public.store_credit_ledger (
+    store_user_id, store_id, transaction_type,
+    amount, balance_before, balance_after,
+    idempotency_key, created_by, notes
+  ) VALUES (
+    p_store_user_id, v_store_id, v_tx_type,
+    p_amount, v_credit_before, v_credit_after,
+    p_idempotency_key, v_caller_id, COALESCE(p_notes, 'Admin credit adjustment')
+  );
+
+  RETURN jsonb_build_object('success', true, 'balance_before', v_credit_before, 'balance_after', v_credit_after);
+EXCEPTION
+  WHEN unique_violation THEN
+    RETURN jsonb_build_object('error', 'Duplicate adjustment: idempotency key already used');
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.get_delivery_offers()
+RETURNS TABLE(
+  id uuid, store_user_id uuid, status text, pickup_address text,
+  pickup_lat double precision, pickup_lng double precision, dropoff_area text,
+  vehicle_type text, package_size text, payout_amount numeric,
+  cash_amount numeric, dispatch_mode text, created_at timestamptz
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $$
+  SELECT
+    d.id, d.store_user_id, d.status::text, d.pickup_address, d.pickup_lat, d.pickup_lng,
+    CASE
+      WHEN position(',' IN COALESCE(d.dropoff_address, '')) > 0
+        THEN left(d.dropoff_address, position(',' IN d.dropoff_address) - 1)
+      ELSE left(COALESCE(d.dropoff_address, ''), 40)
+    END AS dropoff_area,
+    d.vehicle_type::text, d.package_size::text, d.payout_amount,
+    d.cash_amount, d.dispatch_mode, d.created_at
+  FROM public.deliveries d
+  WHERE d.status::text = 'finding_driver'
+    AND d.driver_user_id IS NULL
+    AND has_role(auth.uid(), 'driver');
+$$;
+
+-- ── 8c. updated_at triggers (baseline tables) ─────────────────────────────────
+
+DROP TRIGGER IF EXISTS update_profiles_updated_at ON public.profiles;
+CREATE TRIGGER update_profiles_updated_at
+  BEFORE UPDATE ON public.profiles
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+
+DROP TRIGGER IF EXISTS update_store_profiles_updated_at ON public.store_profiles;
+CREATE TRIGGER update_store_profiles_updated_at
+  BEFORE UPDATE ON public.store_profiles
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+
+DROP TRIGGER IF EXISTS update_driver_profiles_updated_at ON public.driver_profiles;
+CREATE TRIGGER update_driver_profiles_updated_at
+  BEFORE UPDATE ON public.driver_profiles
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+
+DROP TRIGGER IF EXISTS update_deliveries_updated_at ON public.deliveries;
+CREATE TRIGGER update_deliveries_updated_at
+  BEFORE UPDATE ON public.deliveries
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
+
+-- admin_broadcasts trigger is created by 20260428134414 (uses this function)
+
+-- ── 8d. Auth trigger ─────────────────────────────────────────────────────────
+
+DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+CREATE TRIGGER on_auth_user_created
+  AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
 -- ── 9. RLS policies (foundational tables) ────────────────────────────────────
+-- PostgreSQL does not support CREATE POLICY IF NOT EXISTS.
+-- Pattern: DROP IF EXISTS then CREATE — idempotent and safe on fresh DB.
 
 -- profiles
-CREATE POLICY IF NOT EXISTS "Users can read own profile"   ON public.profiles FOR SELECT USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Users can insert own profile" ON public.profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Users can update own profile" ON public.profiles FOR UPDATE USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Admins can read all profiles" ON public.profiles FOR SELECT USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Users can read own profile"   ON public.profiles;
+DROP POLICY IF EXISTS "Users can insert own profile" ON public.profiles;
+DROP POLICY IF EXISTS "Users can update own profile" ON public.profiles;
+DROP POLICY IF EXISTS "Admins can read all profiles" ON public.profiles;
+CREATE POLICY "Users can read own profile"   ON public.profiles FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Users can insert own profile" ON public.profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users can update own profile" ON public.profiles FOR UPDATE USING (auth.uid() = user_id);
+CREATE POLICY "Admins can read all profiles" ON public.profiles FOR SELECT USING (has_role(auth.uid(), 'admin'));
 
 -- user_roles
-CREATE POLICY IF NOT EXISTS "Users can read own roles"          ON public.user_roles FOR SELECT USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Users can insert own non-admin role" ON public.user_roles FOR INSERT WITH CHECK (auth.uid() = user_id AND role IN ('store','driver'));
-CREATE POLICY IF NOT EXISTS "Admins can manage all roles"       ON public.user_roles FOR ALL USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Users can read own roles"            ON public.user_roles;
+DROP POLICY IF EXISTS "Users can insert own non-admin role" ON public.user_roles;
+DROP POLICY IF EXISTS "Admins can manage all roles"         ON public.user_roles;
+CREATE POLICY "Users can read own roles"            ON public.user_roles FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Users can insert own non-admin role" ON public.user_roles FOR INSERT WITH CHECK (auth.uid() = user_id AND role IN ('store','driver'));
+CREATE POLICY "Admins can manage all roles"         ON public.user_roles FOR ALL USING (has_role(auth.uid(), 'admin'));
 
 -- store_profiles
-CREATE POLICY IF NOT EXISTS "Store users can read own store"   ON public.store_profiles FOR SELECT USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Store users can insert own store" ON public.store_profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Store users can update own store" ON public.store_profiles FOR UPDATE USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Admins can read all stores"       ON public.store_profiles FOR SELECT USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Store users can read own store"   ON public.store_profiles;
+DROP POLICY IF EXISTS "Store users can insert own store" ON public.store_profiles;
+DROP POLICY IF EXISTS "Store users can update own store" ON public.store_profiles;
+DROP POLICY IF EXISTS "Admins can read all stores"       ON public.store_profiles;
+CREATE POLICY "Store users can read own store"   ON public.store_profiles FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Store users can insert own store" ON public.store_profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Store users can update own store" ON public.store_profiles FOR UPDATE USING (auth.uid() = user_id);
+CREATE POLICY "Admins can read all stores"       ON public.store_profiles FOR SELECT USING (has_role(auth.uid(), 'admin'));
 
 -- driver_profiles
-CREATE POLICY IF NOT EXISTS "Drivers can read own profile"   ON public.driver_profiles FOR SELECT USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Drivers can insert own profile" ON public.driver_profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Drivers can update own profile" ON public.driver_profiles FOR UPDATE USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Admins can manage all drivers"  ON public.driver_profiles FOR ALL USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Drivers can read own profile"   ON public.driver_profiles;
+DROP POLICY IF EXISTS "Drivers can insert own profile" ON public.driver_profiles;
+DROP POLICY IF EXISTS "Drivers can update own profile" ON public.driver_profiles;
+DROP POLICY IF EXISTS "Admins can manage all drivers"  ON public.driver_profiles;
+CREATE POLICY "Drivers can read own profile"   ON public.driver_profiles FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Drivers can insert own profile" ON public.driver_profiles FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Drivers can update own profile" ON public.driver_profiles FOR UPDATE USING (auth.uid() = user_id);
+CREATE POLICY "Admins can manage all drivers"  ON public.driver_profiles FOR ALL USING (has_role(auth.uid(), 'admin'));
 
 -- deliveries
-CREATE POLICY IF NOT EXISTS "Store users can read own deliveries"    ON public.deliveries FOR SELECT USING (auth.uid() = store_user_id);
-CREATE POLICY IF NOT EXISTS "Store users can create deliveries"      ON public.deliveries FOR INSERT WITH CHECK (auth.uid() = store_user_id);
-CREATE POLICY IF NOT EXISTS "Stores can update own pending deliveries" ON public.deliveries FOR UPDATE USING (auth.uid() = store_user_id);
-CREATE POLICY IF NOT EXISTS "Drivers can read assigned deliveries"   ON public.deliveries FOR SELECT USING (auth.uid() = driver_user_id);
-CREATE POLICY IF NOT EXISTS "Drivers can see pending deliveries"     ON public.deliveries FOR SELECT USING (status = 'finding_driver' AND has_role(auth.uid(), 'driver'));
-CREATE POLICY IF NOT EXISTS "Drivers can update assigned deliveries" ON public.deliveries FOR UPDATE USING (auth.uid() = driver_user_id);
-CREATE POLICY IF NOT EXISTS "Admins can manage all deliveries"       ON public.deliveries FOR ALL USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Store users can read own deliveries"      ON public.deliveries;
+DROP POLICY IF EXISTS "Store users can create deliveries"        ON public.deliveries;
+DROP POLICY IF EXISTS "Stores can update own pending deliveries" ON public.deliveries;
+DROP POLICY IF EXISTS "Drivers can read assigned deliveries"     ON public.deliveries;
+DROP POLICY IF EXISTS "Drivers can see pending deliveries"       ON public.deliveries;
+DROP POLICY IF EXISTS "Drivers can update assigned deliveries"   ON public.deliveries;
+DROP POLICY IF EXISTS "Admins can manage all deliveries"         ON public.deliveries;
+CREATE POLICY "Store users can read own deliveries"      ON public.deliveries FOR SELECT USING (auth.uid() = store_user_id);
+CREATE POLICY "Store users can create deliveries"        ON public.deliveries FOR INSERT WITH CHECK (auth.uid() = store_user_id);
+CREATE POLICY "Stores can update own pending deliveries" ON public.deliveries FOR UPDATE USING (auth.uid() = store_user_id);
+CREATE POLICY "Drivers can read assigned deliveries"     ON public.deliveries FOR SELECT USING (auth.uid() = driver_user_id);
+CREATE POLICY "Drivers can see pending deliveries"       ON public.deliveries FOR SELECT USING (status = 'finding_driver' AND has_role(auth.uid(), 'driver'));
+CREATE POLICY "Drivers can update assigned deliveries"   ON public.deliveries FOR UPDATE USING (auth.uid() = driver_user_id);
+CREATE POLICY "Admins can manage all deliveries"         ON public.deliveries FOR ALL USING (has_role(auth.uid(), 'admin'));
 
 -- delivery_events
-CREATE POLICY IF NOT EXISTS "Participants can read delivery events" ON public.delivery_events FOR SELECT TO authenticated
+DROP POLICY IF EXISTS "Participants can read delivery events" ON public.delivery_events;
+DROP POLICY IF EXISTS "Admins manage delivery events"        ON public.delivery_events;
+CREATE POLICY "Participants can read delivery events" ON public.delivery_events FOR SELECT TO authenticated
   USING (EXISTS (SELECT 1 FROM public.deliveries d WHERE d.id = delivery_events.delivery_id AND (d.store_user_id = auth.uid() OR d.driver_user_id = auth.uid())));
-CREATE POLICY IF NOT EXISTS "Admins manage delivery events" ON public.delivery_events FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
+CREATE POLICY "Admins manage delivery events" ON public.delivery_events FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
 
 -- notifications
-CREATE POLICY IF NOT EXISTS "Users can read own notifications"   ON public.notifications FOR SELECT TO authenticated USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Users can update own notifications" ON public.notifications FOR UPDATE TO authenticated USING (auth.uid() = user_id);
-CREATE POLICY IF NOT EXISTS "Admins can manage all notifications" ON public.notifications FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Users can read own notifications"    ON public.notifications;
+DROP POLICY IF EXISTS "Users can update own notifications"  ON public.notifications;
+DROP POLICY IF EXISTS "Admins can manage all notifications" ON public.notifications;
+CREATE POLICY "Users can read own notifications"    ON public.notifications FOR SELECT TO authenticated USING (auth.uid() = user_id);
+CREATE POLICY "Users can update own notifications"  ON public.notifications FOR UPDATE TO authenticated USING (auth.uid() = user_id);
+CREATE POLICY "Admins can manage all notifications" ON public.notifications FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
 
 -- order_status_history
-CREATE POLICY IF NOT EXISTS "Delivery participants can read status history" ON public.order_status_history FOR SELECT TO authenticated
+DROP POLICY IF EXISTS "Delivery participants can read status history" ON public.order_status_history;
+CREATE POLICY "Delivery participants can read status history" ON public.order_status_history FOR SELECT TO authenticated
   USING (EXISTS (SELECT 1 FROM public.deliveries d WHERE d.id = order_status_history.delivery_id AND (d.store_user_id = auth.uid() OR d.driver_user_id = auth.uid())) OR has_role(auth.uid(), 'admin'));
 
 -- store_credit_ledger
-CREATE POLICY IF NOT EXISTS "Stores can read own ledger"        ON public.store_credit_ledger FOR SELECT USING (auth.uid() = store_user_id);
-CREATE POLICY IF NOT EXISTS "Admins can read all ledger entries" ON public.store_credit_ledger FOR SELECT USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Stores can read own ledger"        ON public.store_credit_ledger;
+DROP POLICY IF EXISTS "Admins can read all ledger entries" ON public.store_credit_ledger;
+CREATE POLICY "Stores can read own ledger"        ON public.store_credit_ledger FOR SELECT USING (auth.uid() = store_user_id);
+CREATE POLICY "Admins can read all ledger entries" ON public.store_credit_ledger FOR SELECT USING (has_role(auth.uid(), 'admin'));
 
 -- rider_earnings_review
-CREATE POLICY IF NOT EXISTS "Riders can read own earnings reviews" ON public.rider_earnings_review FOR SELECT TO authenticated USING (driver_user_id = auth.uid());
-CREATE POLICY IF NOT EXISTS "Admins manage earnings reviews"       ON public.rider_earnings_review FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
+DROP POLICY IF EXISTS "Riders can read own earnings reviews" ON public.rider_earnings_review;
+DROP POLICY IF EXISTS "Admins manage earnings reviews"       ON public.rider_earnings_review;
+CREATE POLICY "Riders can read own earnings reviews" ON public.rider_earnings_review FOR SELECT TO authenticated USING (driver_user_id = auth.uid());
+CREATE POLICY "Admins manage earnings reviews"       ON public.rider_earnings_review FOR ALL TO authenticated USING (has_role(auth.uid(), 'admin'));
 
 -- ── 10. Indexes ───────────────────────────────────────────────────────────────
 

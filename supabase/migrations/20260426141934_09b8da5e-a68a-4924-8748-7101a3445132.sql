@@ -21,7 +21,8 @@ WHERE approval_status = 'approved' AND is_online = true;
 GRANT SELECT ON public.public_drivers TO authenticated;
 
 -- 2. Fix privilege escalation in user_roles: prevent self-assigning admin role
-DROP POLICY IF EXISTS "Users can insert own role" ON public.user_roles;
+DROP POLICY IF EXISTS "Users can insert own role"            ON public.user_roles;
+DROP POLICY IF EXISTS "Users can insert own non-admin role"  ON public.user_roles;
 
 CREATE POLICY "Users can insert own non-admin role"
 ON public.user_roles

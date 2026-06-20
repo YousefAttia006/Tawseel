@@ -27,8 +27,8 @@
 -- =============================================================================
 
 -- ─── 0. haversine_km helper (idempotent — also defined remotely in 20260620020000) ──
--- Defined here so that a fresh supabase db reset can run this migration without
--- depending on a remote-only stub. CREATE OR REPLACE is safe if it already exists.
+-- Redefine with NUMERIC return type (baseline had double precision — must DROP first).
+DROP FUNCTION IF EXISTS public.haversine_km(double precision, double precision, double precision, double precision);
 CREATE OR REPLACE FUNCTION haversine_km(
   lat1 DOUBLE PRECISION, lng1 DOUBLE PRECISION,
   lat2 DOUBLE PRECISION, lng2 DOUBLE PRECISION

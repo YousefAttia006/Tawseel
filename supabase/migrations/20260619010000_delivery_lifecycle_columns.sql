@@ -42,11 +42,13 @@ CREATE TABLE IF NOT EXISTS public.rider_earnings_review (
 ALTER TABLE public.rider_earnings_review ENABLE ROW LEVEL SECURITY;
 
 -- Rider can read their own reviews
+DROP POLICY IF EXISTS "Riders can read own earnings reviews" ON public.rider_earnings_review;
 CREATE POLICY "Riders can read own earnings reviews"
 ON public.rider_earnings_review FOR SELECT TO authenticated
 USING (driver_user_id = auth.uid());
 
 -- Admin manages all
+DROP POLICY IF EXISTS "Admins manage earnings reviews" ON public.rider_earnings_review;
 CREATE POLICY "Admins manage earnings reviews"
 ON public.rider_earnings_review FOR ALL TO authenticated
 USING  (public.has_role(auth.uid(), 'admin'::app_role))
@@ -66,6 +68,7 @@ CREATE TABLE IF NOT EXISTS public.delivery_events (
 ALTER TABLE public.delivery_events ENABLE ROW LEVEL SECURITY;
 
 -- Store and driver can read events for their delivery
+DROP POLICY IF EXISTS "Participants can read delivery events" ON public.delivery_events;
 CREATE POLICY "Participants can read delivery events"
 ON public.delivery_events FOR SELECT TO authenticated
 USING (EXISTS (
@@ -75,6 +78,7 @@ USING (EXISTS (
 ));
 
 -- Admin manages all
+DROP POLICY IF EXISTS "Admins manage delivery events" ON public.delivery_events;
 CREATE POLICY "Admins manage delivery events"
 ON public.delivery_events FOR ALL TO authenticated
 USING  (public.has_role(auth.uid(), 'admin'::app_role))

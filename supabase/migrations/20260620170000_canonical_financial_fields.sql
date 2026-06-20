@@ -54,8 +54,7 @@ BEGIN
   END IF;
 
   IF v_total < v_platform_fee THEN
-    RAISE EXCEPTION 'store total %% is below platform fee %% EGP', v_total, v_platform_fee
-      USING ERRCODE = 'check_violation';
+    RAISE EXCEPTION 'store total % is below platform fee % EGP', v_total, v_platform_fee;
   END IF;
 
   -- Server derives all canonical fields — client cannot set them independently.
