@@ -21,6 +21,17 @@ const json = (b: unknown, s = 200) =>
 
 const MAX_JOBS_PER_RUN = 20;
 
+/** Constant-time string comparison to avoid leaking the cron secret via timing. */
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  // Compare against a fixed length so the loop count never depends on input length.
+  let diff = ab.length ^ bb.length;
+  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ (bb[i] ?? 0);
+  return diff === 0;
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
 
@@ -32,7 +43,7 @@ Deno.serve(async (req: Request) => {
   }
   const authHeader = req.headers.get("Authorization") ?? "";
   const supplied = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : authHeader;
-  if (supplied !== expectedSecret) {
+  if (!timingSafeEqualStr(supplied, expectedSecret)) {
     return json({ error: "unauthorized" }, 401);
   }
 

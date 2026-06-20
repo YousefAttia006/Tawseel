@@ -14,3 +14,19 @@ verify_jwt = false
 
 [functions.bootstrap-admin]
 verify_jwt = true
+
+# FPD-009: these endpoints are called WITHOUT a Supabase user JWT and enforce their
+# own authentication, so platform JWT verification must be disabled or the gateway
+# would reject legitimate calls before our checks run.
+
+# Called by pg_cron with the CRON_DRAIN_SECRET (constant-time compared in-function).
+[functions.drain-notification-jobs]
+verify_jwt = false
+
+# Called by Paymob servers; authenticity enforced via mandatory HMAC validation.
+[functions.paymob-webhook]
+verify_jwt = false
+
+# Browser return URL after payment; performs safe redirect validation in-function.
+[functions.paymob-redirect]
+verify_jwt = false
