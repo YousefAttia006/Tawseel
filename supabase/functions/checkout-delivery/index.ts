@@ -69,33 +69,42 @@ Deno.serve(async (req: Request) => {
         delivery_id: attempt.delivery_id, credit_applied: attempt.credit_applied, card_amount: 0 });
     }
 
-    // ── Create (or reuse) the delivery bound to the quote ──────────────────────
-    let deliveryId = attempt.delivery_id;
-    if (!deliveryId) {
-      const { data: del, error: delErr } = await supabase.from("deliveries").insert({
-        store_user_id: user.id,
-        pickup_address, pickup_lat, pickup_lng,
-        dropoff_address, dropoff_lat, dropoff_lng,
-        customer_phone: customer_phone || null,
-        notes: [customer_phone ? `Phone: ${customer_phone}` : null,
-                dropoff_text ? `Dropoff: ${dropoff_text}` : null, notes || null]
-                .filter(Boolean).join(" | ") || null,
-        vehicle_type: "motorcycle",
-        cash_amount: cash_amount || 0,
-        status: "pending",
-        dispatch_mode: "standard",
-        payment_status: "unpaid",
-        quote_id,                 // binding trigger sets store_total/payout from the snapshot
-      }).select("id, store_total_amount, payout_amount").single();
-      if (delErr || !del) return json({ error: "quote_invalid_or_expired" }, 409);
-      deliveryId = del.id as string;
-    }
+    // ── Create (or reuse) the delivery bound to the quote — serialized ────────
+    // create_delivery_for_checkout uses FOR UPDATE on the checkout_attempts row
+    // so concurrent requests with the same key each create exactly one delivery.
+    const composedNotes = [
+      customer_phone ? `Phone: ${customer_phone}` : null,
+      dropoff_text ? `Dropoff: ${dropoff_text}` : null,
+      notes || null,
+    ].filter(Boolean).join(" | ") || null;
 
-    // Trusted store total from the delivery row (set by the quote-binding trigger).
-    const { data: delRow } = await supabase
-      .from("deliveries").select("store_total_amount, payout_amount, payment_status, status")
-      .eq("id", deliveryId).single();
-    const storeTotal = Number(delRow?.store_total_amount ?? delRow?.payout_amount ?? 0);
+    const { data: createData, error: createErr } = await supabase.rpc(
+      "create_delivery_for_checkout",
+      {
+        p_attempt_id:      attempt.attempt_id,
+        p_store_user_id:   user.id,
+        p_quote_id:        quote_id,
+        p_pickup_address:  pickup_address,
+        p_pickup_lat:      pickup_lat,
+        p_pickup_lng:      pickup_lng,
+        p_dropoff_address: dropoff_address,
+        p_dropoff_lat:     dropoff_lat,
+        p_dropoff_lng:     dropoff_lng,
+        p_customer_phone:  customer_phone || null,
+        p_notes:           composedNotes,
+        p_cash_amount:     cash_amount || 0,
+      },
+    );
+    if (createErr || !(createData as any)?.ok) {
+      const reason = (createData as any)?.reason ?? createErr?.message ?? "delivery_create_failed";
+      if (reason === "attempt_terminal") {
+        return json({ error: "checkout_already_complete", status: (createData as any)?.status }, 409);
+      }
+      return json({ error: reason }, 409);
+    }
+    const createResult = createData as { ok: boolean; is_new: boolean; delivery_id: string; store_total: number };
+    const deliveryId = createResult.delivery_id;
+    const storeTotal = Number(createResult.store_total ?? 0);
 
     // Server-known available credit.
     const { data: storeProfile } = await supabase
