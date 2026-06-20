@@ -108,11 +108,11 @@ export default function DriverDashboard() {
   // Fetch active delivery + store info
   useEffect(() => {
     if (!user || gateLoading) return;
-    supabase.from('deliveries').select('*')
-      .eq('driver_user_id', user.id)
-      .not('status', 'in', '("delivered","cancelled")')
-      .maybeSingle()
-      .then(async ({ data }) => {
+    // Use backend-enforced safe view: excludes customer_phone and exact dropoff
+    // coordinates before OTP verification (status < picked_up).
+    supabase.rpc('get_active_delivery_safe')
+      .then(async ({ data: rpcData }) => {
+        const data = (rpcData as { ok?: boolean; delivery?: any } | null)?.delivery ?? null;
         if (data) {
           setActiveDelivery(data);
           setDriverStatus('on_delivery');
