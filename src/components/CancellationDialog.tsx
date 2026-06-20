@@ -55,54 +55,19 @@ export function CancellationDialog({ delivery, role, onCancelled, children }: Ca
     if (!user || !selectedReason) return;
     setLoading(true);
     try {
-      // Update delivery status
-      await supabase.from('deliveries').update({
-        status: 'cancelled',
-        cancelled_at: new Date().toISOString(),
-      }).eq('id', delivery.id);
-
-      // Record cancellation
-      await supabase.from('cancellations').insert({
-        delivery_id: delivery.id,
-        cancelled_by: user.id,
-        cancelled_by_role: role,
-        reason: selectedReason === 'Other' ? reason : selectedReason,
-        penalty_amount: hasPenalty ? 10 : 0,
-        penalty_to: hasPenalty ? (role === 'store' ? 'driver' : 'platform') : null,
-        driver_arrived_at: driverArrivedAt,
-        driver_wait_minutes: driverWaitMinutes,
-      });
-
-      // Apply penalty logic
-      if (hasPenalty && role === 'store' && delivery.driver_user_id) {
-        // Store cancellation after driver arrival + 3 min wait: 10 EGP to driver
-        await supabase.from('driver_balance_transactions').insert({
-          driver_user_id: delivery.driver_user_id,
-          type: 'cancellation_compensation',
-          amount: 10,
-          delivery_id: delivery.id,
-          description: t.cancellation?.compensationDesc || 'Cancellation compensation',
-        });
-        await supabase.from('driver_profiles')
-          .update({ balance: (await supabase.from('driver_profiles').select('balance').eq('user_id', delivery.driver_user_id).single()).data?.balance + 10 })
-          .eq('user_id', delivery.driver_user_id);
-      }
-
-      if (hasPenalty && role === 'driver') {
-        // Driver cancellation after arrival: 10 EGP deduction
-        await supabase.from('driver_balance_transactions').insert({
-          driver_user_id: user.id,
-          type: 'cancellation_penalty',
-          amount: -10,
-          delivery_id: delivery.id,
-          description: t.cancellation?.penaltyDesc || 'Cancellation penalty',
-        });
-        const { data: dp } = await supabase.from('driver_profiles').select('balance').eq('user_id', user.id).single();
-        if (dp) {
-          await supabase.from('driver_profiles')
-            .update({ balance: dp.balance - 10 })
-            .eq('user_id', user.id);
+      // FPD-004: status change + cancellation record + penalty are applied
+      // atomically server-side. Direct client UPDATE of deliveries is no longer
+      // permitted (RLS), so route through the authorized RPC.
+      const { data: result, error: rpcError } = await supabase.rpc(
+        'cancel_delivery_by_participant',
+        {
+          p_delivery_id: delivery.id,
+          p_reason: selectedReason === 'Other' ? reason : selectedReason,
         }
+      );
+      if (rpcError) throw rpcError;
+      if (result && (result as any).ok === false) {
+        throw new Error((result as any).error || (t.common.error as string));
       }
 
       // Send notification
