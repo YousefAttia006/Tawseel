@@ -3,7 +3,7 @@ import { useLanguage } from '@/i18n/LanguageContext';
 import { useAuth } from '@/hooks/useAuth';
 import { BottomNav, driverNavItems } from '@/components/BottomNav';
 import { Button } from '@/components/ui/button';
-import { User, CreditCard, FileText, Globe, LogOut, ChevronLeft, ChevronRight } from 'lucide-react';
+import { User, CreditCard, FileText, Globe, LogOut, ChevronLeft, ChevronRight, Shield, Mail } from 'lucide-react';
 import { DeleteAccountButton } from '@/components/DeleteAccountButton';
 
 export default function DriverSettings() {
@@ -17,6 +17,8 @@ export default function DriverSettings() {
     { icon: User, label: t.settings.personalInfo, path: '/driver/settings/info' },
     { icon: CreditCard, label: t.settings.paymentInfo, path: '/driver/payout' },
     { icon: FileText, label: t.settings.termsAndConditions, path: '/driver/settings/terms' },
+    { icon: Shield, label: t.settings.privacyPolicy, path: '/driver/settings/privacy' },
+    { icon: Mail, label: t.settings.contactUs, path: '/driver/settings/contact' },
   ];
 
   return (

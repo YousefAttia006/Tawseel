@@ -3,6 +3,4 @@ use_frameworks!
 
 target 'App' do
   pod 'Paymob'
-  pod 'FirebaseCore', '11.15.0'
-  pod 'FirebaseMessaging', '11.15.0'
 end

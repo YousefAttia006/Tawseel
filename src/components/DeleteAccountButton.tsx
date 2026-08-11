@@ -39,7 +39,7 @@ export function DeleteAccountButton() {
           .filter((k) => k.startsWith('sb-') || k.includes('supabase'))
           .forEach((k) => localStorage.removeItem(k));
       } catch {}
-      window.location.replace('/auth');
+      window.location.replace('/#/auth');
     } catch (e: any) {
       toast.error(e?.message || 'Failed to delete account');
       setLoading(false);

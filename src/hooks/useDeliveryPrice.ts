@@ -33,6 +33,37 @@ interface ZoneQuoteResponse {
   error?: string;
   error_ar?: string;
   error_code?: string;
+  /** Google-encoded polyline of the real road route, from the server. */
+  route_polyline?: string | null;
+}
+
+/**
+ * Decode a Google "encoded polyline" string into lat/lng points.
+ * Standalone (no google.maps.geometry dependency) so the route can be drawn
+ * even before/without the Maps JS geometry library. Algorithm per Google's
+ * Encoded Polyline Algorithm Format.
+ */
+function decodePolyline(encoded: string): { lat: number; lng: number }[] {
+  const points: { lat: number; lng: number }[] = [];
+  let index = 0, lat = 0, lng = 0;
+  while (index < encoded.length) {
+    let result = 0, shift = 0, b: number;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lat += (result & 1) ? ~(result >> 1) : (result >> 1);
+    result = 0; shift = 0;
+    do {
+      b = encoded.charCodeAt(index++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lng += (result & 1) ? ~(result >> 1) : (result >> 1);
+    points.push({ lat: lat / 1e5, lng: lng / 1e5 });
+  }
+  return points;
 }
 
 /** No-op: pricing is now zone-based and computed server-side. */
@@ -77,15 +108,21 @@ export function useDeliveryPrice(
       setErrorCode(null);
 
       try {
-        // Trusted server-side zone quote — zone found by pickup point,
-        // distance computed via haversine, price from zone km_ranges.
-        const { data: quoteData, error: quoteError } = await supabase.rpc(
-          'get_delivery_quote',
+        // Trusted server-side zone quote. The delivery-quote Edge Function
+        // computes the REAL road distance (Google Routes API) server-side, then
+        // prices it from the zone km_ranges. Distance is never sent by the
+        // client, so it cannot be faked to lower the price. Falls back to
+        // haversine server-side if Google is unavailable.
+        const { data: quoteData, error: quoteError } = await supabase.functions.invoke(
+          'delivery-quote',
           {
-            p_pickup_lat: pickup.lat,
-            p_pickup_lng: pickup.lng,
-            p_dest_lat:   dropoff.lat,
-            p_dest_lng:   dropoff.lng,
+            body: {
+              action: 'preview',
+              pickup_lat:  pickup.lat,
+              pickup_lng:  pickup.lng,
+              dropoff_lat: dropoff.lat,
+              dropoff_lng: dropoff.lng,
+            },
           }
         );
 
@@ -122,8 +159,19 @@ export function useDeliveryPrice(
         setError(false);
         setLoading(false);
 
-        // Fetch route path from Google Maps for visual display only.
-        // This result is NOT used for pricing — server haversine is authoritative.
+        // Preferred: draw the real road route from the server's Google Routes
+        // polyline. This works regardless of client-side Maps key restrictions
+        // (no dependency on the legacy Directions API being enabled).
+        if (quote.route_polyline) {
+          const path = decodePolyline(quote.route_polyline);
+          if (path.length >= 2) {
+            setRoutePath(path);
+            return;
+          }
+        }
+
+        // Fallback: client-side DirectionsService (used only when the server
+        // didn't return a polyline). Visual only — pricing is server-authoritative.
         if (window.google?.maps?.DirectionsService) {
           if (!serviceRef.current) {
             serviceRef.current = new google.maps.DirectionsService();
@@ -144,6 +192,11 @@ export function useDeliveryPrice(
                     lng: p.lng(),
                   })) ?? [];
                 setRoutePath(path);
+              } else {
+                // Route drawing failed — log why so we can see it in the device
+                // console (REQUEST_DENIED = Directions API not enabled / key
+                // restriction; ZERO_RESULTS = no drivable route).
+                console.warn('[DirectionsService] route failed, status =', status);
               }
             }
           );

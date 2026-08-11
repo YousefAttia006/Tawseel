@@ -1,6 +1,5 @@
 import UIKit
 import Capacitor
-import FirebaseCore
 
 @UIApplicationMain
 @MainActor
@@ -12,7 +11,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     private let brandGreen = UIColor(red: 0, green: 200/255.0, blue: 120/255.0, alpha: 1)
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        FirebaseApp.configure()
         // Show branded splash overlay immediately — hides the white Capacitor loading screen
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             self.showSplashOverlay()

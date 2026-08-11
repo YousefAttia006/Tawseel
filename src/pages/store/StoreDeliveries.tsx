@@ -36,7 +36,7 @@ export default function StoreDeliveries() {
 
   const filtered = deliveries.filter(d =>
     tab === 'active'
-      ? !['delivered', 'cancelled'].includes(d.status)
+      ? !['delivered', 'cancelled', 'pending'].includes(d.status)
       : ['delivered', 'cancelled'].includes(d.status)
   );
 

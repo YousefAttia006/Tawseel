@@ -92,7 +92,7 @@ Deno.serve(async (req: Request) => {
   const { data: broadcasts } = await supabase
     .from("admin_broadcasts").select("*").in("id", claimedIds);
 
-  const results: Array<{ id: string; recipients: number; status: string }> = [];
+  const results: Array<{ id: string; recipients: number; status: string; push?: string }> = [];
 
   for (const b of broadcasts ?? []) {
     try {
@@ -116,9 +116,10 @@ Deno.serve(async (req: Request) => {
       }));
       for (let i = 0; i < sendRecordRows.length; i += 500) {
         await supabase.from("broadcast_send_records")
-          .insert(sendRecordRows.slice(i, i + 500))
-          .onConflict("broadcast_id,recipient_user_id,channel")
-          .ignoreDuplicates();
+          .upsert(sendRecordRows.slice(i, i + 500), {
+            onConflict: "broadcast_id,recipient_user_id,channel",
+            ignoreDuplicates: true,
+          });
       }
 
       // FPD-010: atomically claim ONLY 'pending' records (pending -> sending).
@@ -150,7 +151,10 @@ Deno.serve(async (req: Request) => {
       }
 
       // Fire push via send-push (service role — authorized)
+      // pushOk requires at least one push ACCEPTED by APNs/FCM — a 200 response
+      // where every device failed is NOT success (that masking hid real outages).
       let pushOk = false;
+      let pushSummary: string | null = null;
       try {
         const pushBody: Record<string, unknown> = {
           title: b.title,
@@ -162,14 +166,23 @@ Deno.serve(async (req: Request) => {
         if (pendingIds.length > 0) {
           const pushRes = await supabase.functions.invoke("send-push", { body: pushBody });
           if (pushRes.error) {
+            pushSummary = `send-push error: ${pushRes.error.message}`;
             console.error(`[dispatch-broadcasts] push failed for ${b.id}:`, pushRes.error.message);
           } else {
-            pushOk = true;
+            const d = pushRes.data as { sent_count?: number; failed?: number; errors?: string[] } | null;
+            const sent = d?.sent_count ?? 0;
+            const failed = d?.failed ?? 0;
+            pushOk = sent > 0 || failed === 0;
+            if (failed > 0) {
+              pushSummary = `push: ${sent} delivered, ${failed} failed — ${(d?.errors ?? []).slice(0, 3).join("; ")}`;
+              console.error(`[dispatch-broadcasts] partial/total push failure for ${b.id}: ${pushSummary}`);
+            }
           }
         } else {
           pushOk = true; // nothing to send — already fully sent
         }
       } catch (pushErr) {
+        pushSummary = `push threw: ${(pushErr as Error).message}`;
         console.error(`[dispatch-broadcasts] push threw for ${b.id}:`, pushErr);
       }
 
@@ -189,7 +202,12 @@ Deno.serve(async (req: Request) => {
 
       // Atomic completion — clears lease
       await supabase.rpc("complete_admin_broadcast", { p_id: b.id, p_sent_count: recipientIds.length });
-      results.push({ id: b.id, recipients: recipientIds.length, status: "sent" });
+      // Surface the real push outcome on the broadcast row so the Admin UI
+      // shows failures instead of a silent "sent".
+      if (pushSummary) {
+        await supabase.from("admin_broadcasts").update({ error: pushSummary }).eq("id", b.id);
+      }
+      results.push({ id: b.id, recipients: recipientIds.length, status: "sent", push: pushSummary ?? "ok" });
     } catch (e) {
       await supabase.rpc("fail_admin_broadcast", { p_id: b.id, p_error: (e as Error).message });
       results.push({ id: b.id, recipients: 0, status: "failed" });

@@ -2,7 +2,7 @@ import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { HashRouter, Routes, Route, Navigate } from "react-router-dom";
 import { LanguageProvider } from "@/i18n/LanguageContext";
 import Index from "./pages/Index";
 import StoreDashboard from "./pages/store/StoreDashboard";
@@ -13,6 +13,7 @@ import StoreSettings from "./pages/store/StoreSettings";
 import StoreSettingsInfo from "./pages/store/StoreSettingsInfo";
 import StoreSettingsPayment from "./pages/store/StoreSettingsPayment";
 import StoreTerms from "./pages/store/StoreTerms";
+import StorePrivacy from "./pages/store/StorePrivacy";
 import StoreContact from "./pages/store/StoreContact";
 import StoreCredit from "./pages/store/StoreCredit";
 import DriverDashboard from "./pages/driver/DriverDashboard";
@@ -24,6 +25,8 @@ import DriverPayments from "./pages/driver/DriverPayments";
 import DriverSettings from "./pages/driver/DriverSettings";
 import DriverSettingsInfo from "./pages/driver/DriverSettingsInfo";
 import DriverTerms from "./pages/driver/DriverTerms";
+import DriverPrivacy from "./pages/driver/DriverPrivacy";
+import DriverContact from "./pages/driver/DriverContact";
 import DriverWallet from "./pages/driver/DriverWallet";
 import AdminLogin from "./pages/admin/AdminLogin";
 import AdminDashboard from "./pages/admin/AdminDashboard";
@@ -33,10 +36,10 @@ import Notifications from "./pages/Notifications";
 import Auth from "./pages/Auth";
 import ForgotPassword from "./pages/ForgotPassword";
 import CreateNewPassword from "./pages/CreateNewPassword";
-import Verify from "./pages/Verify";
 import PaymentComplete from "./pages/PaymentComplete";
 import NotFound from "./pages/NotFound";
 import RequireVerified from "./components/RequireVerified";
+import { AuthProvider } from "@/hooks/useAuth";
 import { useEffect } from "react";
 import { initPushNotifications } from "@/lib/pushNotifications";
 
@@ -50,13 +53,13 @@ const App = () => {
       <TooltipProvider>
         <Toaster />
         <Sonner />
-        <BrowserRouter>
+        <AuthProvider>
+        <HashRouter>
           <Routes>
             <Route path="/" element={<Index />} />
             <Route path="/auth" element={<Auth />} />
             <Route path="/forgot-password" element={<ForgotPassword />} />
             <Route path="/create-new-password" element={<RequireVerified><CreateNewPassword /></RequireVerified>} />
-            <Route path="/verify" element={<Verify />} />
             <Route path="/payment-complete/:intentId" element={<PaymentComplete />} />
             <Route path="/welcome" element={<Navigate to="/auth" replace />} />
             {/* Store routes */}
@@ -68,6 +71,7 @@ const App = () => {
             <Route path="/store/settings/info" element={<RequireVerified><StoreSettingsInfo /></RequireVerified>} />
             <Route path="/store/settings/payment" element={<RequireVerified><StoreSettingsPayment /></RequireVerified>} />
             <Route path="/store/settings/terms" element={<RequireVerified><StoreTerms /></RequireVerified>} />
+            <Route path="/store/settings/privacy" element={<RequireVerified><StorePrivacy /></RequireVerified>} />
             <Route path="/store/settings/contact" element={<RequireVerified><StoreContact /></RequireVerified>} />
             <Route path="/store/settings/credit" element={<RequireVerified><StoreCredit /></RequireVerified>} />
             {/* Driver routes */}
@@ -80,6 +84,8 @@ const App = () => {
             <Route path="/driver/settings" element={<RequireVerified><DriverSettings /></RequireVerified>} />
             <Route path="/driver/settings/info" element={<RequireVerified><DriverSettingsInfo /></RequireVerified>} />
             <Route path="/driver/settings/terms" element={<RequireVerified><DriverTerms /></RequireVerified>} />
+            <Route path="/driver/settings/privacy" element={<RequireVerified><DriverPrivacy /></RequireVerified>} />
+            <Route path="/driver/settings/contact" element={<RequireVerified><DriverContact /></RequireVerified>} />
             <Route path="/driver/wallet" element={<RequireVerified><DriverWallet /></RequireVerified>} />
             {/* Messaging */}
             <Route path="/messages" element={<RequireVerified><Messages /></RequireVerified>} />
@@ -92,7 +98,8 @@ const App = () => {
             {/* Catch-all */}
             <Route path="*" element={<NotFound />} />
           </Routes>
-        </BrowserRouter>
+        </HashRouter>
+        </AuthProvider>
       </TooltipProvider>
     </LanguageProvider>
   </QueryClientProvider>

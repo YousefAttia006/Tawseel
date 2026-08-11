@@ -46,6 +46,19 @@ Deno.serve(async (req) => {
       if (lookupErr || !foundId) return json({ error: 'no_account' }, 404);
       user_id = foundId;
 
+      // SEC-003: per-account send throttle. Reject if an OTP was issued for this
+      // account within the last 30 seconds, to stop send-flooding / SMS-style abuse.
+      const { data: recent } = await supabase
+        .from('email_otps')
+        .select('created_at')
+        .eq('user_id', user_id)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (recent?.created_at && (Date.now() - new Date(recent.created_at).getTime()) < 30_000) {
+        return json({ error: 'too_many_requests' }, 429);
+      }
+
       const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
       const otpHash = await hashOTP(otpCode);
       const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
@@ -116,8 +129,21 @@ Deno.serve(async (req) => {
         return json({ error: 'otp_expired' }, 400);
       }
 
+      // SEC-003: brute-force lockout. After 5 wrong attempts the OTP is dead and
+      // the user must request a new code — caps guessing at 5/10^6 per code.
+      if ((otpRow.attempt_count ?? 0) >= 5) {
+        await supabase.from('email_otps').delete().eq('id', otpRow.id);
+        return json({ error: 'too_many_attempts' }, 429);
+      }
+
       const inputHash = await hashOTP(otp);
-      if (inputHash !== otpRow.otp_hash) return json({ error: 'invalid_otp' }, 400);
+      if (inputHash !== otpRow.otp_hash) {
+        await supabase
+          .from('email_otps')
+          .update({ attempt_count: (otpRow.attempt_count ?? 0) + 1 })
+          .eq('id', otpRow.id);
+        return json({ error: 'invalid_otp' }, 400);
+      }
 
       await supabase.from('email_otps').update({ is_verified: true }).eq('id', otpRow.id);
       return json({ success: true });

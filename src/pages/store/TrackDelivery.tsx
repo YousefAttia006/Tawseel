@@ -202,6 +202,7 @@ export default function TrackDelivery() {
   const [cancelling, setCancelling] = useState(false);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [cancelMode, setCancelMode] = useState<'refund' | 'credit' | null>(null);
+  const [retryingRefund, setRetryingRefund] = useState(false);
   const [pickupOtp, setPickupOtp] = useState<string | null>(null);
   const [storeResponseSent, setStoreResponseSent] = useState(false);
   const [responseCountdown, setResponseCountdown] = useState<number | null>(null);
@@ -394,6 +395,38 @@ export default function TrackDelivery() {
   };
 
 
+  const retryRefund = async (mode: 'refund' | 'credit') => {
+    if (!delivery || !user) return;
+    setRetryingRefund(true);
+    try {
+      const { data, error: fnError } = await supabase.functions.invoke('refund-delivery', {
+        body: { delivery_id: delivery.id, mode },
+      });
+      if (fnError || !data?.success) {
+        toast.error(data?.error || fnError?.message || 'Refund request failed. Please try again.');
+        return;
+      }
+      if (data.refunded) {
+        const amt = data.amount_egp;
+        toast.success(
+          mode === 'credit'
+            ? `${amt} EGP added to your store credit.`
+            : `${amt} EGP refund initiated to your card (3–7 business days).`
+        );
+      } else if (data.reason === 'no_charge') {
+        toast.success('No charge was found for this order.');
+      } else if (data.reason === 'already_processed') {
+        toast.success('Refund was already processed.');
+      } else {
+        toast.warning(data.refund_error || 'Refund could not be processed automatically — our team will handle it.');
+      }
+    } catch {
+      toast.error(t.common.error);
+    } finally {
+      setRetryingRefund(false);
+    }
+  };
+
   // Server-authoritative: the RPC owns the timestamp, authorization check, and audit event.
   // 'no_response' is only written by expire_store_arrival_responses (server timeout worker);
   // the client requests a state refresh instead of writing it directly.
@@ -464,8 +497,38 @@ export default function TrackDelivery() {
     return (
       <div className="min-h-[100dvh] bg-background safe-top flex flex-col items-center justify-center gap-4 px-6 text-center">
         <div className="w-14 h-14 rounded-full border-4 border-primary border-t-transparent animate-spin" />
-        <p className="text-base font-bold">Confirming payment…</p>
-        <p className="text-sm text-muted-foreground">Please wait a moment. Do not close the app.</p>
+        <p className="text-base font-bold">{delivery.payment_status === 'paid' ? 'Confirming payment…' : (lang === 'ar' ? 'لم يكتمل الدفع' : 'Payment not completed')}</p>
+        <p className="text-sm text-muted-foreground">{delivery.payment_status === 'paid' ? (lang === 'ar' ? 'يرجى الانتظار قليلاً.' : 'Please wait a moment.') : (lang === 'ar' ? 'يمكنك إلغاء هذا الطلب.' : 'You can cancel this order.')}</p>
+        <button
+          className="mt-4 text-sm text-muted-foreground underline underline-offset-2"
+          onClick={() => setShowCancelConfirm(true)}
+          disabled={cancelling}
+        >
+          {lang === 'ar' ? 'إلغاء الطلب' : 'Cancel order'}
+        </button>
+        {showCancelConfirm && (
+          <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40" onClick={() => setShowCancelConfirm(false)}>
+            <div className="bg-card rounded-t-3xl w-full max-w-lg p-6 space-y-5 shadow-2xl" onClick={e => e.stopPropagation()}>
+              <div className="flex flex-col items-center gap-1 text-center">
+                <div className="w-10 h-10 rounded-full bg-destructive/10 flex items-center justify-center mb-1">
+                  <AlertTriangle className="w-5 h-5 text-destructive" />
+                </div>
+                <h3 className="text-base font-bold">{lang === 'ar' ? 'إلغاء الطلب' : 'Cancel Order'}</h3>
+                <p className="text-sm text-muted-foreground">
+                  {lang === 'ar' ? 'لم يتم الدفع. سيُلغى الطلب.' : 'No payment was made. The order will be cancelled.'}
+                </p>
+              </div>
+              <div className="flex gap-3">
+                <Button variant="outline" className="flex-1 h-11 rounded-xl" onClick={() => setShowCancelConfirm(false)} disabled={cancelling}>
+                  {lang === 'ar' ? 'رجوع' : 'Back'}
+                </Button>
+                <Button className="flex-1 h-11 rounded-xl bg-destructive hover:bg-destructive/90" onClick={() => cancelOrder('credit')} disabled={cancelling}>
+                  {cancelling ? <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" /> : (lang === 'ar' ? 'تأكيد الإلغاء' : 'Confirm cancel')}
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -643,11 +706,39 @@ export default function TrackDelivery() {
         )}
 
         {delivery.status === 'cancelled' && (
-          <div className="bg-destructive/10 rounded-2xl border border-destructive/20 p-5 flex flex-col items-center gap-2 text-center">
+          <div className="bg-destructive/10 rounded-2xl border border-destructive/20 p-5 flex flex-col items-center gap-3 text-center">
             <XCircle className="w-10 h-10 text-destructive" />
             <p className="text-sm font-bold text-destructive">{t.cancellation?.orderCancelled || 'Order Cancelled'}</p>
             {delivery.cancelled_at && (
               <p className="text-xs text-muted-foreground">{new Date(delivery.cancelled_at).toLocaleTimeString()}</p>
+            )}
+            {delivery.payment_status === 'paid' && !retryingRefund && (
+              <div className="flex flex-col gap-2 w-full mt-1">
+                <p className="text-xs text-muted-foreground">
+                  {lang === 'ar' ? 'تم خصم قيمة الطلب. هل تريد استرداده؟' : 'The delivery fee was charged. Get it back:'}
+                </p>
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="flex-1 rounded-xl text-xs gap-1"
+                    onClick={() => retryRefund('refund')}
+                  >
+                    💳 {lang === 'ar' ? 'استرداد للبطاقة' : 'Refund to card'}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="flex-1 rounded-xl text-xs gap-1"
+                    onClick={() => retryRefund('credit')}
+                  >
+                    🎁 {lang === 'ar' ? 'رصيد' : 'Store credit'}
+                  </Button>
+                </div>
+              </div>
+            )}
+            {retryingRefund && (
+              <span className="w-5 h-5 border-2 border-destructive border-t-transparent rounded-full animate-spin" />
             )}
           </div>
         )}

@@ -20,7 +20,7 @@ public class PaymobPlugin: CAPPlugin, CAPBridgedPlugin, PaymobSDKDelegate {
         let saveCardDefault = call.getBool("saveCardDefault", false)
 
         guard !publicKey.isEmpty, !clientSecret.isEmpty else {
-            call.unimplemented("publicKey and clientSecret are required")
+            call.reject("publicKey and clientSecret are required")
             return
         }
 
@@ -29,7 +29,7 @@ public class PaymobPlugin: CAPPlugin, CAPBridgedPlugin, PaymobSDKDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self = self,
                   let vc = (self.bridge as? NSObject)?.value(forKey: "viewController") as? UIViewController else {
-                call.unimplemented("No view controller available")
+                call.reject("No view controller available")
                 return
             }
 
@@ -52,7 +52,7 @@ public class PaymobPlugin: CAPPlugin, CAPBridgedPlugin, PaymobSDKDelegate {
             } catch {
                 self.pendingCall = nil
                 self.paymobSDK  = nil
-                call.unimplemented("Failed to present payment: \(error.localizedDescription)")
+                call.reject("Failed to present payment: \(error.localizedDescription)")
             }
         }
     }

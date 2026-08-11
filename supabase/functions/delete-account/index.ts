@@ -36,7 +36,30 @@ Deno.serve(async (req) => {
       { auth: { autoRefreshToken: false, persistSession: false } },
     );
 
-    // Step 1: Delete rows that reference driver_profiles / store_profiles before deleting those profiles
+    // Step 1 — Nullify non-cascading FK references in audit/history tables.
+    // These rows are preserved (financial/operational audit trail) but the
+    // user reference must be cleared before auth.users deletion is allowed.
+    await Promise.all([
+      admin.from('delivery_events').update({ actor_id: null }).eq('actor_id', userId),
+      admin.from('admin_financial_audit').update({ rider_user_id: null }).eq('rider_user_id', userId),
+      admin.from('admin_financial_audit').update({ actor_admin_id: null }).eq('actor_admin_id', userId),
+      admin.from('refund_attempts').update({ requested_by: null }).eq('requested_by', userId),
+      admin.from('rider_payout_requests').update({ processed_by: null }).eq('processed_by', userId),
+      admin.from('rider_earnings_review').update({ driver_user_id: null }).eq('driver_user_id', userId),
+      admin.from('rider_earnings_review').update({ reviewing_admin: null }).eq('reviewing_admin', userId),
+      admin.from('password_recovery_audit').update({ admin_id: null }).eq('admin_id', userId),
+    ]);
+
+    // Step 2 — Delete user-owned rows with non-cascading or RESTRICT FKs.
+    await Promise.all([
+      admin.from('store_credit_ledger').delete().eq('store_user_id', userId),
+      admin.from('payment_intents').delete().eq('user_id', userId),
+      admin.from('payment_attempts').delete().eq('store_user_id', userId),
+      admin.from('password_recovery_audit').delete().eq('user_id', userId),
+      admin.from('delivery_otps').delete().eq('driver_user_id', userId),
+    ]);
+
+    // Step 3 — Delete rows referencing driver_profiles / store_profiles before those profiles.
     await Promise.all([
       admin.from('push_tokens').delete().eq('user_id', userId),
       admin.from('public_drivers').delete().eq('user_id', userId),
@@ -48,14 +71,14 @@ Deno.serve(async (req) => {
       admin.from('user_roles').delete().eq('user_id', userId),
     ]);
 
-    // Step 2: Delete profile rows (these may be referenced by deliveries etc via FKs)
+    // Step 4 — Delete profile rows.
     await Promise.all([
       admin.from('driver_profiles').delete().eq('user_id', userId),
       admin.from('store_profiles').delete().eq('user_id', userId),
       admin.from('profiles').delete().eq('user_id', userId),
     ]);
 
-    // Step 3: Delete the auth user (cascades anything left in auth schema)
+    // Step 5 — Delete the auth user (cascades anything remaining in auth schema).
     const { error } = await admin.auth.admin.deleteUser(userId);
     if (error) throw error;
 

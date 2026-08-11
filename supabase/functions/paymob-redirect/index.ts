@@ -8,7 +8,9 @@ Deno.serve(async (req: Request) => {
   // JavaScript-based redirect back to the Capacitor app.
   // WKWebView handles the capacitor:// custom scheme natively.
   // The 600ms fallback covers dev/browser environments.
-  const path = `/payment-complete/${intentId}`;
+  // HashRouter: route must live in the URL hash so the Capacitor webview loads
+  // index.html (the only file that exists) and React resolves the route client-side.
+  const path = `/#/payment-complete/${intentId}`;
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>

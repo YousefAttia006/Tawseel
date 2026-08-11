@@ -1,7 +1,7 @@
 import { useSwipeBack } from '@/hooks/useSwipeBack';
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowLeft, MapPin, Banknote, Phone, CreditCard, Loader2 } from 'lucide-react';
+import { ArrowLeft, MapPin, Banknote, Phone, Loader2 } from 'lucide-react';
 import { useLanguage } from '@/i18n/LanguageContext';
 import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
@@ -9,12 +9,13 @@ import { GoogleMapView } from '@/components/GoogleMap';
 import { AddressPickerSheet } from '@/components/AddressPickerSheet';
 import { DeliveryPriceBar } from '@/components/DeliveryPriceBar';
 import { useDeliveryPrice } from '@/hooks/useDeliveryPrice';
-import { usePaymentCard } from '@/hooks/usePaymentCard';
 import { PaymobCheckoutModal } from '@/components/PaymobCheckoutModal';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Capacitor } from '@capacitor/core';
 import PaymobNative from '@/lib/paymob-native';
+import { usePaymentCard } from '@/hooks/usePaymentCard';
+import { CreditCard, CheckCircle2 } from 'lucide-react';
 
 import { toast } from 'sonner';
 import { motion } from 'framer-motion';
@@ -27,14 +28,10 @@ interface LocationData {
 }
 
 export default function CreateDelivery() {
-  const { t } = useLanguage();
+  const { t, lang } = useLanguage();
   const { user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   useSwipeBack();
-  const { hasCard, loading: cardLoading, refetch: refetchCard, startCardSave } = usePaymentCard();
-  const [cardAdding, setCardAdding] = useState(false);
-  // checkout: used for card-save gate (non-iOS native + web)
-  const [checkout, setCheckout] = useState<{ intentId: string; checkoutUrl: string } | null>(null);
   // paymentCheckout: used for delivery payment (non-iOS native + web)
   const [paymentCheckout, setPaymentCheckout] = useState<{ intentId: string; checkoutUrl: string; deliveryId: string } | null>(null);
 
@@ -70,6 +67,8 @@ export default function CreateDelivery() {
   const [cashAmount, setCashAmountState] = useState<string>(draft?.cashAmount ?? '');
   const [customerPhone, setCustomerPhoneState] = useState<string>(draft?.customerPhone ?? '');
 
+  const { card: savedCard, hasCard } = usePaymentCard();
+  const [useSavedCard, setUseSavedCard] = useState(false);
   const [loading, setLoading] = useState(false);
   const [pickerOpen, setPickerOpen] = useState<'pickup' | 'dropoff' | null>(null);
 
@@ -131,14 +130,18 @@ export default function CreateDelivery() {
     let deliveryId: string | null = null;
     try {
       // STEP 1 — Create a fresh binding quote at submit time.
-      // get_delivery_quote (in the hook) is for preview only and does not store.
-      // create_delivery_quote stores an immutable 10-minute snapshot.
-      // This ensures the price cannot be manipulated by the client.
-      const { data: quoteData, error: quoteError } = await supabase.rpc('create_delivery_quote', {
-        p_pickup_lat: pickup.lat,
-        p_pickup_lng: pickup.lng,
-        p_dest_lat:   dropoff.lat,
-        p_dest_lng:   dropoff.lng,
+      // The preview hook does not store. The delivery-quote Edge Function
+      // (action: 'bind') computes the REAL road distance server-side (Google
+      // Routes API) and stores an immutable 10-minute snapshot priced from it.
+      // Distance is computed server-side, so the price cannot be manipulated.
+      const { data: quoteData, error: quoteError } = await supabase.functions.invoke('delivery-quote', {
+        body: {
+          action: 'bind',
+          pickup_lat:  pickup.lat,
+          pickup_lng:  pickup.lng,
+          dropoff_lat: dropoff.lat,
+          dropoff_lng: dropoff.lng,
+        },
       });
 
       if (quoteError || !quoteData) {
@@ -178,6 +181,7 @@ export default function CreateDelivery() {
           quote_id: quoteId,
           idempotency_key: idempotencyKeyRef.current,
           use_credit: useCredit,
+          use_saved_card: useSavedCard,
           native: Capacitor.isNativePlatform(),
           pickup_address: pickup.address, pickup_lat: pickup.lat, pickup_lng: pickup.lng,
           dropoff_address: dropoff.address, dropoff_lat: dropoff.lat, dropoff_lng: dropoff.lng,
@@ -201,9 +205,17 @@ export default function CreateDelivery() {
         return;
       }
 
+      // Saved card — charged server-side, delivery activation via webhook.
+      if (data.method === 'saved_card') {
+        idempotencyKeyRef.current = crypto.randomUUID();
+        clearDraft();
+        navigate(`/store/track/${deliveryId}`);
+        return;
+      }
+
       // Card or credit+card — proceed with Paymob using the trusted card amount.
-      if (Capacitor.getPlatform() === 'ios') {
-        // STEP 3 (iOS only) — Open the Paymob native SDK sheet.
+      if (Capacitor.isNativePlatform()) {
+        // STEP 3 (native iOS + Android) — Open the Paymob native SDK sheet.
         // The webhook (paymob-webhook) sets delivery status → finding_driver when payment
         // is confirmed server-side. If payment is rejected, delivery stays pending and
         // the track page shows the appropriate state.
@@ -235,7 +247,8 @@ export default function CreateDelivery() {
         clearDraft();
         navigate(`/store/track/${deliveryId}`);
       } else {
-        // Android native + Web — open Paymob checkout in Custom Tab (Android) or browser (web).
+        // Web only — open Paymob unified checkout in a browser tab.
+        // (Native iOS + Android use the Paymob SDK sheet above.)
         // Payment confirmation comes from the webhook via realtime and DB polling in the modal.
         setPaymentCheckout({
           intentId: data.intent_id as string,
@@ -253,82 +266,6 @@ export default function CreateDelivery() {
       setLoading(false);
     }
   };
-
-  // Card gate
-  if (!authLoading && !cardLoading && !hasCard) {
-    return (
-      <div className="min-h-[100dvh] bg-background safe-top flex flex-col">
-        {checkout && (
-          <PaymobCheckoutModal
-            checkoutUrl={checkout.checkoutUrl}
-            intentId={checkout.intentId}
-            onSuccess={() => { setCheckout(null); refetchCard(); }}
-            onError={(msg) => { setCheckout(null); toast.error(msg); }}
-            onClose={() => setCheckout(null)}
-          />
-        )}
-        <div className="px-5 pt-6 pb-3 flex items-center gap-3">
-          <button onClick={() => navigate(-1)} className="icon-btn -ml-2">
-            <ArrowLeft className="w-5 h-5" />
-          </button>
-          <h1 className="text-lg font-bold">{t.store.createDelivery}</h1>
-        </div>
-        <div className="flex-1 flex flex-col items-center justify-center px-6 gap-5 text-center">
-          <div className="w-16 h-16 rounded-2xl bg-primary/10 flex items-center justify-center">
-            <CreditCard className="w-8 h-8 text-primary" />
-          </div>
-          <div className="space-y-1">
-            <h2 className="text-lg font-bold">Payment card required</h2>
-            <p className="text-sm text-muted-foreground">
-              Add a payment card before creating your first delivery. A 1 EGP verification charge will be made.
-            </p>
-          </div>
-          <Button
-            onClick={async () => {
-              setCardAdding(true);
-              try {
-                const result = await startCardSave('/store/create');
-                if (Capacitor.getPlatform() === 'ios') {
-                  // iOS native — Paymob SDK sheet
-                  const pay = await PaymobNative.pay({
-                    publicKey: result.publicKey,
-                    clientSecret: result.clientSecret,
-                    showSaveCard: true,
-                    saveCardDefault: true,
-                  });
-                  if (pay.status === 'successful') {
-                    // Poll briefly for TOKEN webhook to save card in DB
-                    for (let i = 0; i < 10; i++) {
-                      await new Promise(r => setTimeout(r, 1000));
-                      await refetchCard();
-                      const { data: c } = await supabase.from('payment_cards').select('id').eq('user_id', user!.id).eq('is_default', true).maybeSingle();
-                      if (c) break;
-                    }
-                    await refetchCard();
-                    toast.success('Card saved successfully!');
-                  } else {
-                    toast.error(pay.errorMessage || 'Card could not be saved. Please try again.');
-                  }
-                } else {
-                  // Android native + Web — browser checkout (Custom Tab on Android)
-                  setCheckout(result);
-                }
-              } catch (err: unknown) {
-                const msg = err instanceof Error ? err.message : 'Could not start checkout';
-                toast.error(msg);
-              } finally {
-                setCardAdding(false);
-              }
-            }}
-            disabled={cardAdding}
-            className="w-full h-12 rounded-xl font-bold"
-          >
-            {cardAdding ? <Loader2 className="w-5 h-5 animate-spin" /> : 'Add payment card'}
-          </Button>
-        </div>
-      </div>
-    );
-  }
 
   // canSubmit: require a valid server quote (finalPrice set, not out-of-zone).
   // The actual binding quote is fetched fresh at submit time (create_delivery_quote).
@@ -533,6 +470,36 @@ export default function CreateDelivery() {
               );
             })()}
           </div>
+        )}
+
+        {/* Saved card selector — shown when store has a card on file */}
+        {false && hasCard && savedCard && (
+          <button
+            type="button"
+            onClick={() => setUseSavedCard(v => !v)}
+            className={cn(
+              'flex items-center gap-3 w-full px-4 py-3 rounded-xl border-2 transition-all text-left',
+              useSavedCard
+                ? 'border-primary bg-primary/5'
+                : 'border-border hover:border-primary/40'
+            )}
+          >
+            <div className={cn(
+              'w-9 h-9 rounded-full flex items-center justify-center shrink-0',
+              useSavedCard ? 'bg-primary/10' : 'bg-muted'
+            )}>
+              <CreditCard className={cn('w-4 h-4', useSavedCard ? 'text-primary' : 'text-muted-foreground')} />
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-sm font-semibold">
+                {savedCard.card_type ? `${savedCard.card_type} ` : ''}{savedCard.masked_pan ?? 'Saved card'}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {lang === 'ar' ? 'ادفع بالبطاقة المحفوظة' : 'Pay with saved card'}
+              </p>
+            </div>
+            {useSavedCard && <CheckCircle2 className="w-5 h-5 text-primary shrink-0" />}
+          </button>
         )}
 
         <motion.div whileTap={{ scale: 0.98 }}>

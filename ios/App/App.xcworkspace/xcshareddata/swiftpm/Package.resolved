@@ -1,4 +1,5 @@
 {
+  "originHash" : "edd2de5a5c26875fb3d599e204778434df6f521988bfaebf0137029c12a47f9a",
   "pins" : [
     {
       "identity" : "capacitor-swift-pm",
@@ -10,5 +11,5 @@
       }
     }
   ],
-  "version" : 2
+  "version" : 3
 }

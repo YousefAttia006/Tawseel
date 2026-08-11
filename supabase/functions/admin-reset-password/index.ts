@@ -187,10 +187,21 @@ Deno.serve(async (req: Request) => {
       return json({ error: 'Failed to update password: ' + pwError.message }, 500);
     }
 
-    // ── 7. Revoke all existing sessions ───────────────────────────────────
-    const { error: revokeErr } = await admin.rpc('revoke_user_sessions', { target_user_id });
-    if (revokeErr) {
-      console.error('[admin-reset-password] session revocation failed:', revokeErr.message);
+    // ── 7. Revoke existing sessions (only when NOT forcing a password change) ─
+    // When forced_change_required=true the driver must keep their current session
+    // so they can reach /create-new-password and call complete-forced-password-change
+    // with a valid token. Revoking sessions here kills that token before the driver
+    // can complete the forced-change flow, causing a 401. The complete-forced-password-change
+    // function revokes sessions after the new password is confirmed.
+    // When forced_change_required=false the admin is just resetting the password
+    // directly, so we revoke to force a fresh login with the new credentials.
+    let revokeErr: { message: string } | null = null;
+    if (!forced_change_required) {
+      const { error } = await admin.rpc('revoke_user_sessions', { target_user_id });
+      revokeErr = error;
+      if (revokeErr) {
+        console.error('[admin-reset-password] session revocation failed:', revokeErr.message);
+      }
     }
 
     // ── 8. Update account_security ────────────────────────────────────────

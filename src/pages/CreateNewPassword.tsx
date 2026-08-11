@@ -57,14 +57,14 @@ export default function CreateNewPassword() {
         const { error: signInError } = await supabase.auth.signInWithPassword({ email: user.email, password });
         if (signInError) {
           toast.error(isRTL ? "تم تحديث كلمة المرور، يرجى تسجيل الدخول مجددًا" : "Password updated — please sign in again");
-          window.location.replace('/auth');
+          window.location.replace('/#/auth');
           return;
         }
       }
 
       // Full page reload clears all React state (including mustChangePassword)
       // so RequireVerified never flashes the forced-change redirect again.
-      window.location.replace('/');
+      window.location.replace('/#/');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Something went wrong";
       toast.error(msg);

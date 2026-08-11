@@ -8,6 +8,10 @@
  *   - full_credit    : deduct credit + activate delivery atomically, no Paymob
  *   - partial_credit : deduct credit once + Paymob intention for the remainder
  *
+ * use_saved_card=true: skip the Paymob UI sheet entirely — charge the stored
+ * card token server-side via Paymob Accept API. Paymob fires the same
+ * TRANSACTION webhook so delivery activation is still handled atomically.
+ *
  * Idempotency: one idempotency_key -> one checkout_attempts row -> one delivery.
  * Money movement uses existing idempotent RPCs (ledger unique keys prevent
  * double deduction / double compensation).
@@ -42,7 +46,7 @@ Deno.serve(async (req: Request) => {
 
     const body = await req.json();
     const {
-      quote_id, idempotency_key, use_credit = false, native = false,
+      quote_id, idempotency_key, use_credit = false, use_saved_card = false, native = false,
       pickup_address, pickup_lat, pickup_lng,
       dropoff_address, dropoff_lat, dropoff_lng,
       customer_phone, dropoff_text, notes, cash_amount = 0, return_to,
@@ -50,7 +54,7 @@ Deno.serve(async (req: Request) => {
 
     if (!quote_id || !idempotency_key) return json({ error: "quote_id and idempotency_key are required" }, 400);
 
-    // ── Idempotent attempt claim ───────────────────────────────────────────────
+    // -- Idempotent attempt claim
     const { data: beginData, error: beginErr } = await supabase.rpc("begin_checkout", {
       p_idempotency_key: idempotency_key,
       p_store_user_id:   user.id,
@@ -63,15 +67,11 @@ Deno.serve(async (req: Request) => {
       card_amount: number; payment_intent_id: string | null;
     };
 
-    // Retry of an already-finished credit checkout → return the prior outcome.
     if (attempt.status === "paid_by_credit") {
       return json({ success: true, idempotent: true, method: "store_credit",
         delivery_id: attempt.delivery_id, credit_applied: attempt.credit_applied, card_amount: 0 });
     }
 
-    // ── Create (or reuse) the delivery bound to the quote — serialized ────────
-    // create_delivery_for_checkout uses FOR UPDATE on the checkout_attempts row
-    // so concurrent requests with the same key each create exactly one delivery.
     const composedNotes = [
       customer_phone ? `Phone: ${customer_phone}` : null,
       dropoff_text ? `Dropoff: ${dropoff_text}` : null,
@@ -106,9 +106,8 @@ Deno.serve(async (req: Request) => {
     const deliveryId = createResult.delivery_id;
     const storeTotal = Number(createResult.store_total ?? 0);
 
-    // Server-known available credit.
     const { data: storeProfile } = await supabase
-      .from("store_profiles").select("store_credit").eq("user_id", user.id).maybeSingle();
+      .from("store_profiles").select("store_name, phone, store_credit").eq("user_id", user.id).maybeSingle();
     const availableCredit = Number(storeProfile?.store_credit ?? 0);
 
     let plan;
@@ -118,7 +117,7 @@ Deno.serve(async (req: Request) => {
       return json({ error: "invalid_store_total" }, 400);
     }
 
-    // ── Branch: full credit ────────────────────────────────────────────────────
+    // -- Branch: full credit
     if (plan.branch === "full_credit") {
       const { data: spend, error: spendErr } = await supabase.rpc(
         "spend_store_credit_and_activate_delivery",
@@ -135,9 +134,7 @@ Deno.serve(async (req: Request) => {
         store_total: storeTotal, credit_applied: plan.creditApplied, card_amount: 0 });
     }
 
-    // ── Card branch (no_credit full total, or partial remainder) ──────────────
-    // FPD-005: atomically claim card-intent creation so one idempotency key yields
-    // exactly one Paymob intention. Retries return the SAME stored intention.
+    // -- Card branch
     const methodLabel = plan.branch === "partial_credit" ? "credit_plus_card" : "card";
     const { data: claimData, error: claimErr } = await supabase.rpc("claim_checkout_card_intent", {
       p_attempt_id: attempt.attempt_id,
@@ -150,7 +147,14 @@ Deno.serve(async (req: Request) => {
     };
 
     if (claim.action === "return_existing") {
-      // Same key already has a live intention — return it unchanged (no 2nd intent).
+      // Saved-card retry: checkout_url is empty string
+      if (!claim.checkout_url) {
+        return json({
+          success: true, idempotent: true, method: "saved_card",
+          delivery_id: claim.delivery_id, store_total: claim.store_total_amount,
+          credit_applied: claim.credit_applied, card_amount: claim.card_amount,
+        });
+      }
       return json({
         success: true, idempotent: true,
         method: claim.branch === "partial_credit" ? "credit_plus_card" : "card",
@@ -165,14 +169,13 @@ Deno.serve(async (req: Request) => {
         delivery_id: claim.delivery_id }, 409);
     }
     if (claim.action === "in_progress") {
-      // Another concurrent request is creating the intention — retry shortly.
       return json({ error: "checkout_in_progress", retry: true }, 409);
     }
     if (claim.action !== "create") {
       return json({ error: "checkout_claim_unexpected", action: claim.action }, 500);
     }
 
-    // We hold the claim (status = creating_intent). Deduct partial credit once.
+    // Deduct partial credit once
     if (plan.branch === "partial_credit") {
       const { data: ded, error: dedErr } = await supabase.rpc("deduct_store_credit_for_card_charge", {
         p_user_id: user.id, p_amount: plan.creditApplied,
@@ -188,21 +191,102 @@ Deno.serve(async (req: Request) => {
     }
 
     const cardAmountCents = Math.round(plan.cardAmount * 100);
+
+    // -- Saved-card token charge path
+    if (use_saved_card) {
+      const { data: savedCard } = await supabase
+        .from("payment_cards")
+        .select("paymob_token, masked_pan")
+        .eq("user_id", user.id)
+        .eq("is_default", true)
+        .maybeSingle();
+
+      if (!savedCard?.paymob_token) {
+        await supabase.rpc("release_checkout_card_intent", {
+          p_attempt_id: attempt.attempt_id, p_status: "started",
+        });
+        return json({ error: "no_saved_card" }, 400);
+      }
+
+      let tokenResult: { intentId: string; success: boolean; errorMessage?: string };
+      try {
+        tokenResult = await chargeWithSavedToken(supabase, {
+          userId: user.id,
+          deliveryId,
+          amountCents: cardAmountCents,
+          paymobToken: savedCard.paymob_token as string,
+          storeName: storeProfile?.store_name ?? "Store",
+          storePhone: storeProfile?.phone ?? "01000000000",
+          storeEmail: user.email ?? "store@tawseel.app",
+        });
+      } catch (e) {
+        if (plan.branch === "partial_credit") {
+          const { data: refund } = await supabase.rpc("apply_store_credit_refund", {
+            p_delivery_id: deliveryId, p_amount: plan.creditApplied,
+            p_idempotency_key: `${idempotency_key}-compensate`,
+            p_notes: "Checkout: token charge failed — credit returned",
+          });
+          const refundOk = (refund as { success?: boolean } | null)?.success === true;
+          await supabase.rpc("release_checkout_card_intent", {
+            p_attempt_id: attempt.attempt_id,
+            p_status: refundOk ? "compensated" : "requires_review",
+          });
+        } else {
+          await supabase.rpc("release_checkout_card_intent", {
+            p_attempt_id: attempt.attempt_id, p_status: "started",
+          });
+        }
+        return json({ error: `token_charge_failed: ${(e as Error).message}` }, 402);
+      }
+
+      if (!tokenResult.success) {
+        if (plan.branch === "partial_credit") {
+          const { data: refund } = await supabase.rpc("apply_store_credit_refund", {
+            p_delivery_id: deliveryId, p_amount: plan.creditApplied,
+            p_idempotency_key: `${idempotency_key}-compensate`,
+            p_notes: "Checkout: token charge declined — credit returned",
+          });
+          const refundOk = (refund as { success?: boolean } | null)?.success === true;
+          await supabase.rpc("release_checkout_card_intent", {
+            p_attempt_id: attempt.attempt_id,
+            p_status: refundOk ? "compensated" : "requires_review",
+          });
+        } else {
+          await supabase.rpc("release_checkout_card_intent", {
+            p_attempt_id: attempt.attempt_id, p_status: "started",
+          });
+        }
+        return json({ error: tokenResult.errorMessage || "card_declined" }, 402);
+      }
+
+      // Token charge succeeded. Record the attempt; Paymob TRANSACTION webhook activates delivery.
+      await supabase.rpc("record_checkout_card_intent", {
+        p_attempt_id: attempt.attempt_id, p_delivery_id: deliveryId, p_branch: plan.branch,
+        p_store_total: storeTotal, p_credit_applied: plan.creditApplied, p_card_amount: plan.cardAmount,
+        p_payment_intent: tokenResult.intentId,
+        p_client_secret: "", p_checkout_url: "", p_public_key: "",
+      });
+
+      return json({
+        success: true, method: "saved_card",
+        delivery_id: deliveryId, store_total: storeTotal,
+        credit_applied: plan.creditApplied, card_amount: plan.cardAmount,
+      });
+    }
+
+    // -- Normal Paymob intention path
     let intent;
     try {
       intent = await createPaymobIntention(supabase, {
         userId: user.id, deliveryId, amountCents: cardAmountCents, native, returnTo: return_to,
       });
     } catch (e) {
-      // Intention creation failed. Compensate partial credit once (idempotent) and
-      // mark the attempt compensated; no-credit attempts release back to 'started'.
       if (plan.branch === "partial_credit") {
         const { data: refund } = await supabase.rpc("apply_store_credit_refund", {
           p_delivery_id: deliveryId, p_amount: plan.creditApplied,
           p_idempotency_key: `${idempotency_key}-compensate`,
           p_notes: "Checkout: Paymob setup failed — credit returned",
         });
-        // FPD-006: only treat refund as done when success === true; else flag review.
         const refundOk = (refund as { success?: boolean } | null)?.success === true;
         await supabase.rpc("release_checkout_card_intent", {
           p_attempt_id: attempt.attempt_id,
@@ -216,7 +300,6 @@ Deno.serve(async (req: Request) => {
       return json({ error: `payment_setup_failed: ${(e as Error).message}` }, 402);
     }
 
-    // Persist the issued intention and move to card_pending (idempotent retry source).
     await supabase.rpc("record_checkout_card_intent", {
       p_attempt_id: attempt.attempt_id, p_delivery_id: deliveryId, p_branch: plan.branch,
       p_store_total: storeTotal, p_credit_applied: plan.creditApplied, p_card_amount: plan.cardAmount,
@@ -225,7 +308,6 @@ Deno.serve(async (req: Request) => {
       p_public_key: intent.publicKey,
     });
 
-    // Webhook (process_paymob_payment) activates the delivery on card success.
     return json({
       success: true, method: methodLabel,
       delivery_id: deliveryId, store_total: storeTotal,
@@ -239,7 +321,135 @@ Deno.serve(async (req: Request) => {
   }
 });
 
-/** Creates a payment_intents row + Paymob intention for an EXACT server-derived amount. */
+/**
+ * Charges a saved card token server-side via Paymob Accept API (v2).
+ * Paymob fires the TRANSACTION webhook so delivery activation is automatic via process_paymob_payment.
+ */
+async function chargeWithSavedToken(
+  supabase: ReturnType<typeof createClient>,
+  opts: {
+    userId: string;
+    deliveryId: string;
+    amountCents: number;
+    paymobToken: string;
+    storeName: string;
+    storePhone: string;
+    storeEmail: string;
+  },
+): Promise<{ intentId: string; success: boolean; errorMessage?: string }> {
+  const secretKey = Deno.env.get("PAYMOB_SECRET_KEY")!;
+  const integrationId = parseInt(Deno.env.get("PAYMOB_INTEGRATION_ID") ?? "0", 10);
+  const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
+
+  const parts = String(opts.storeName).trim().split(" ");
+  const firstName = parts[0] || "Store";
+  const lastName = parts.slice(1).join(" ") || "User";
+
+  const { data: intentRow, error: intentErr } = await supabase.from("payment_intents").insert({
+    user_id: opts.userId,
+    delivery_id: opts.deliveryId,
+    intent_type: "delivery_payment",
+    amount_cents: opts.amountCents,
+    status: "pending",
+    return_to: null,
+  }).select("id").single();
+  if (intentErr || !intentRow) throw new Error("intent_row_failed");
+  const intentId = intentRow.id as string;
+
+  // Step 1: Auth token
+  const authRes = await fetch("https://accept.paymob.com/api/auth/tokens", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ api_key: secretKey }),
+  });
+  if (!authRes.ok) {
+    await supabase.from("payment_intents").update({ status: "failed" }).eq("id", intentId);
+    throw new Error(`paymob_auth_${authRes.status}`);
+  }
+  const { token: authToken } = await authRes.json() as { token: string };
+
+  // Step 2: Create order
+  const orderRes = await fetch("https://accept.paymob.com/api/ecommerce/orders", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      auth_token: authToken,
+      delivery_needed: false,
+      amount_cents: opts.amountCents,
+      currency: "EGP",
+      merchant_order_id: intentId,
+      items: [],
+    }),
+  });
+  if (!orderRes.ok) {
+    await supabase.from("payment_intents").update({ status: "failed" }).eq("id", intentId);
+    throw new Error(`paymob_order_${orderRes.status}`);
+  }
+  const orderData = await orderRes.json() as { id: number };
+  const orderId = orderData.id;
+  await supabase.from("payment_intents").update({ paymob_order_id: String(orderId) }).eq("id", intentId);
+
+  // Step 3: Payment key
+  const pkRes = await fetch("https://accept.paymob.com/api/acceptance/payment_keys", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      auth_token: authToken,
+      amount_cents: opts.amountCents,
+      expiration: 3600,
+      order_id: orderId,
+      billing_data: {
+        first_name: firstName,
+        last_name: lastName,
+        phone_number: opts.storePhone || "01000000000",
+        email: opts.storeEmail,
+        street: "NA", city: "Cairo", country: "EG", state: "Cairo",
+        apartment: "NA", building: "NA", floor: "NA",
+        shipping_method: "NA", postal_code: "NA",
+      },
+      currency: "EGP",
+      integration_id: integrationId,
+      lock_order_when_paid: false,
+      extras: { intent_id: intentId, intent_type: "delivery_payment" },
+      notification_url: `${supabaseUrl}/functions/v1/paymob-webhook`,
+    }),
+  });
+  if (!pkRes.ok) {
+    await supabase.from("payment_intents").update({ status: "failed" }).eq("id", intentId);
+    throw new Error(`paymob_pk_${pkRes.status}`);
+  }
+  const { token: paymentKey } = await pkRes.json() as { token: string };
+
+  // Step 4: Pay with saved token (server-side, no browser/UI needed)
+  const payRes = await fetch("https://accept.paymob.com/api/acceptance/payments/pay", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      source: { identifier: opts.paymobToken, subtype: "TOKEN" },
+      payment_token: paymentKey,
+    }),
+  });
+  const payData = await payRes.json() as {
+    success?: boolean;
+    id?: number;
+    message?: string;
+    pending?: boolean;
+  };
+
+  if (!payData.success) {
+    await supabase.from("payment_intents").update({ status: "failed" }).eq("id", intentId);
+    return { intentId, success: false, errorMessage: payData.message || "Card was declined" };
+  }
+
+  await supabase.from("payment_intents").update({
+    status: "completed",
+    paymob_transaction_id: String(payData.id),
+  }).eq("id", intentId);
+
+  return { intentId, success: true };
+}
+
+/** Creates a payment_intents row + Paymob v1 intention for an EXACT server-derived amount. */
 async function createPaymobIntention(
   supabase: ReturnType<typeof createClient>,
   opts: { userId: string; deliveryId: string; amountCents: number; native: boolean; returnTo?: string },

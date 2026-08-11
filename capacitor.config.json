@@ -16,5 +16,8 @@
   },
   "android": {
     "allowMixedContent": true
+  },
+  "server": {
+    "androidScheme": "https"
   }
 }

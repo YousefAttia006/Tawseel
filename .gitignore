@@ -53,3 +53,14 @@ android/app/build/
 # Auth key (Apple Push Notifications private key)
 *.p8
 AuthKey_*.p8
+
+# Android release signing (keystore + credentials — never commit)
+*.keystore
+android/keystore.properties
+
+# Firebase / Google service-account private keys (NEVER commit — these grant
+# full backend access and belong only in Supabase secrets)
+*firebase-adminsdk*.json
+*-firebase-adminsdk-*.json
+google-services-account*.json
+service-account*.json

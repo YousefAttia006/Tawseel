@@ -5,6 +5,8 @@ import { MapPicker } from '@/components/MapPicker';
 import { useLanguage } from '@/i18n/LanguageContext';
 import { motion, AnimatePresence } from 'framer-motion';
 import { toast } from 'sonner';
+import { parseGoogleMapsUrl } from '@/lib/parseGoogleMapsUrl';
+import { supabase } from '@/integrations/supabase/client';
 
 
 interface AddressPickerSheetProps {
@@ -40,6 +42,7 @@ export function AddressPickerSheet({
   const [locating, setLocating] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
   const [mapPickerOpen, setMapPickerOpen] = useState(false);
+  const [resolvingLink, setResolvingLink] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const debounceTimer = useRef<ReturnType<typeof setTimeout>>();
   const autocompleteService = useRef<google.maps.places.AutocompleteService | null>(null);
@@ -66,6 +69,7 @@ export function AddressPickerSheet({
       setQuery('');
       setPredictions([]);
       setHasSearched(false);
+      setResolvingLink(false);
     }
   }, [open]);
 
@@ -112,12 +116,81 @@ export function AddressPickerSheet({
     );
   }, []);
 
+  // Resolve coordinates → address (best effort) → confirm the selection.
+  const finishWithCoords = useCallback((lat: number, lng: number) => {
+    const fallback = `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
+    const done = (address: string) => {
+      setResolvingLink(false);
+      onSelect(address, lat, lng);
+      onClose();
+    };
+    try {
+      if (typeof google === 'undefined' || !google.maps?.Geocoder) {
+        done(fallback);
+        return;
+      }
+      const geocoder = new google.maps.Geocoder();
+      let settled = false;
+      const timer = setTimeout(() => { if (!settled) { settled = true; done(fallback); } }, 6000);
+      geocoder.geocode({ location: { lat, lng } }, (results, status) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        done(status === 'OK' && results && results[0] ? results[0].formatted_address : fallback);
+      });
+    } catch {
+      done(fallback);
+    }
+  }, [t, onSelect, onClose]);
+
+  // If the user pasted a Google Maps link, turn it into a pin instead of a
+  // text search. Full links are parsed instantly on-device; short links
+  // (maps.app.goo.gl) are resolved via the resolve-maps-link Edge Function.
+  const tryHandleMapsLink = useCallback(async (value: string): Promise<boolean> => {
+    const ap: any = t.addressPicker;
+    const parsed = parseGoogleMapsUrl(value);
+    if (!parsed) return false;
+
+    if (parsed.coords) {
+      setResolvingLink(true);
+      finishWithCoords(parsed.coords.lat, parsed.coords.lng);
+      return true;
+    }
+
+    if (parsed.needsResolve && parsed.url) {
+      setResolvingLink(true);
+      try {
+        const { data, error } = await supabase.functions.invoke('resolve-maps-link', {
+          body: { url: parsed.url },
+        });
+        const res = data as { ok?: boolean; lat?: number; lng?: number } | null;
+        if (error || !res?.ok || typeof res.lat !== 'number' || typeof res.lng !== 'number') {
+          setResolvingLink(false);
+          toast.error(ap?.linkParseFailed || "Couldn't read that Google Maps link. Try searching or picking on the map.");
+          return true;
+        }
+        finishWithCoords(res.lat, res.lng);
+      } catch {
+        setResolvingLink(false);
+        toast.error(ap?.linkParseFailed || "Couldn't read that Google Maps link. Try searching or picking on the map.");
+      }
+      return true;
+    }
+    return false;
+  }, [t, finishWithCoords]);
+
   const handleInputChange = (value: string) => {
     setQuery(value);
     if (debounceTimer.current) clearTimeout(debounceTimer.current);
     if (!value.trim()) {
       setPredictions([]);
       setHasSearched(false);
+      return;
+    }
+    // A pasted Maps URL short-circuits the place search.
+    if (/^https?:\/\//i.test(value.trim())) {
+      setPredictions([]);
+      void tryHandleMapsLink(value);
       return;
     }
     debounceTimer.current = setTimeout(() => searchPlaces(value), 300);
@@ -337,6 +410,15 @@ export function AddressPickerSheet({
 
             {/* Results */}
             <div className="flex-1 overflow-y-auto px-4 pt-1">
+              {resolvingLink && (
+                <div className="flex items-center justify-center gap-2 py-8">
+                  <Loader2 className="w-5 h-5 text-primary animate-spin" />
+                  <span className="text-sm text-muted-foreground">
+                    {(t.addressPicker as any)?.readingLink || 'Reading Google Maps link...'}
+                  </span>
+                </div>
+              )}
+
               {loading && (
                 <div className="flex items-center justify-center gap-2 py-8">
                   <Loader2 className="w-5 h-5 text-primary animate-spin" />

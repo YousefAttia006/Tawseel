@@ -3,7 +3,7 @@ import { useLanguage } from '@/i18n/LanguageContext';
 import { useAuth } from '@/hooks/useAuth';
 import { BottomNav, storeNavItems } from '@/components/BottomNav';
 import { Button } from '@/components/ui/button';
-import { Store, CreditCard, FileText, Mail, Globe, LogOut, ChevronLeft, ChevronRight, Wallet } from 'lucide-react';
+import { Store, CreditCard, FileText, Mail, Globe, LogOut, ChevronLeft, ChevronRight, Wallet, Shield } from 'lucide-react';
 import { DeleteAccountButton } from '@/components/DeleteAccountButton';
 
 export default function StoreSettings() {
@@ -18,6 +18,7 @@ export default function StoreSettings() {
     { icon: CreditCard, label: t.settings.paymentInfo, path: '/store/settings/payment' },
     { icon: Wallet, label: 'Store Credit', path: '/store/settings/credit' },
     { icon: FileText, label: t.settings.termsAndConditions, path: '/store/settings/terms' },
+    { icon: Shield, label: t.settings.privacyPolicy, path: '/store/settings/privacy' },
     { icon: Mail, label: t.settings.contactUs, path: '/store/settings/contact' },
   ];
 

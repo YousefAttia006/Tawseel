@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>CAPACITOR_DEBUG</key>
 	<string>$(CAPACITOR_DEBUG)</string>
 	<key>CFBundleDevelopmentRegion</key>
@@ -37,15 +39,12 @@
 	<string>Tawseel can save captured document photos to your photo library.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>The microphone may be accessed by the camera when capturing media.</string>
-	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Tawseel uses your location in the background to keep delivery tracking accurate while the app is running.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Tawseel uses your location to track deliveries and navigate to pickup and dropoff points.</string>
 	<key>NSUserNotificationUsageDescription</key>
 	<string>We use notifications to keep you updated on your deliveries and important alerts.</string>
 	<key>UIBackgroundModes</key>
 	<array>
-		<string>bluetooth-central</string>
 		<string>remote-notification</string>
 	</array>
 	<key>UILaunchStoryboardName</key>

@@ -291,7 +291,6 @@ export default function DriverOnboarding() {
 
       const { error } = await supabase.from('driver_profiles').update({
         full_name: form.full_name,
-        phone: form.phone,
         second_phone: form.second_phone,
         date_of_birth: form.date_of_birth,
         national_id_number: form.national_id_number,
@@ -470,7 +469,7 @@ export default function DriverOnboarding() {
   ];
 
   return (
-    <div className={cn('min-h-[100dvh] bg-background safe-top flex flex-col', dir === 'rtl' && 'rtl')} dir={dir}>
+    <div className={cn('h-[100dvh] overflow-hidden bg-background safe-top flex flex-col', dir === 'rtl' && 'rtl')} dir={dir}>
       {/* Draft resume modal */}
       <AnimatePresence>
         {showDraftModal && (
@@ -570,7 +569,7 @@ export default function DriverOnboarding() {
         <Progress value={(step / TOTAL_STEPS) * 100} className="h-2" />
       </div>
 
-      <div className="flex-1 min-h-0 px-5 pb-36 overflow-y-auto">
+      <div className="flex-1 min-h-0 px-5 pb-44 overflow-y-auto">
         <AnimatePresence mode="wait">
           <motion.div
             key={step}

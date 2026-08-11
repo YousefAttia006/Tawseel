@@ -4,23 +4,35 @@ import { useAuth } from '@/hooks/useAuth';
 import { supabase } from '@/integrations/supabase/client';
 
 const Index = () => {
-  const { user, role, loading } = useAuth();
+  const { user, role, loading, authStatus } = useAuth();
   const navigate = useNavigate();
 
   useEffect(() => {
-    if (loading) return;
-
-    // No active session → go straight to unified auth (signup/login)
-    if (!user) {
+    // Only send to /auth when Supabase confirms there is no session. A transient
+    // restore/role failure keeps `loading` true (spinner) — never a redirect.
+    if (authStatus === 'unauthenticated') {
       navigate('/auth', { replace: true });
       return;
     }
 
+    if (loading || !user) return;
+
     // Authenticated — route by role
     const routeDriver = async () => {
-      const { data: profile } = await supabase.from('driver_profiles')
-        .select('onboarding_completed, approval_status')
-        .eq('user_id', user.id).maybeSingle();
+      // On a freshly-created session the driver_profiles read can race ahead
+      // of RLS/session propagation and come back empty even though the
+      // profile exists. Retry briefly before treating "no row" as ground
+      // truth — this is what caused active drivers to be bounced to
+      // onboarding on their very first login after signing in.
+      let profile: { onboarding_completed: boolean; approval_status: string } | null = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const { data, error } = await supabase.from('driver_profiles')
+          .select('onboarding_completed, approval_status')
+          .eq('user_id', user.id).maybeSingle();
+        if (data) { profile = data; break; }
+        if (error) break;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 400));
+      }
 
       if (!profile || !profile.onboarding_completed) {
         navigate('/driver/status', { replace: true });
